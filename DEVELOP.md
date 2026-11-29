@@ -182,7 +182,7 @@ dependencies.
 | `assets/sponsor.png` | WeChat reward QR code shown at the end of `README.zh-CN.md` (not part of the build) |
 | `desktop/` | separate Go module: Wails 3 shell (`main.go`, `engine.go`, `engine_test.go`, `process_*.go`) and `build/` packaging (icon rendered from `frontend/static/logo.svg`, `.app`, DMG) |
 | `.agents/skills/modern-web-guidance/`, `skills-lock.json` | vendored GoogleChrome modern-web-guidance skill (SKILL.md + `guides/`) and its pinned commit, Apache-2.0 / CC-BY-4.0; search it before changing dashboard CSS, layout, tables, dialogs or theme handling |
-| `frontend/` | SvelteKit SPA for the dashboard: Tailwind v4 + shadcn-svelte tokens, zh/en strings, routes and `$lib` API/i18n/theme/layout modules (`dialog.ts` wraps native dialogs and the light-dismiss fallback, `repos.ts` normalises the watched-repo list, `components/ui/select.svelte` is the dependency-free listbox select); `routes/projects/+page.svelte` is the projects screen (add/remove plus the bot's role per repo); `npm run build` writes `cmd/issuekiller/web/dist` |
+| `frontend/` | SvelteKit SPA for the dashboard: Tailwind v4 + shadcn-svelte tokens, zh/en strings, routes and `$lib` API/i18n/theme/layout modules (`dialog.ts` wraps native dialogs and the light-dismiss fallback, `repos.ts` normalises the watched-repo list, `project-config.ts` reads/writes one project's overrides, `components/ui/select.svelte` is the dependency-free listbox select); `routes/projects/+page.svelte` is the projects screen (add/remove plus the bot's role per repo) and `routes/projects/config/+page.svelte` edits one project; `npm run build` writes `cmd/issuekiller/web/dist` |
 
 ## 5. State model and phases
 
@@ -756,18 +756,21 @@ decoder ignores them and a dashboard save drops them. Publishing creates the tag
 and the release in one call (`target_commitish` = default branch), so the token
 needs `contents: write`, which the push-capable bot token already has.
 
-The dashboard's settings panel edits the same block: `/api/config` sends the
-one-day/09:00 defaults as `defaults.release` and renders one row per repo with
-the switch, the interval, the time and the `v` prefix switch; the PUT rejects
+The dashboard edits the same block per project, on `/projects/config?repo=…`:
+`/api/config` sends the
+one-day/09:00 defaults as `defaults.release` and the page renders one project's
+switch, the interval, the time and the `v` prefix switch; the PUT rejects
 `intervalDays` below 1 (or a non-integer), a `time` that is not `HH:MM` and a
 non-boolean `vPrefix` before the temp-file `loadConfig`, instead of letting the
 loader clamp or fall back, and strips the
 removed bump keys. An empty `time` means “use the default” and is dropped, like
 a null; `vPrefix` is written only when it differs from the default, like the
-time, and a row left off with the defaults is removed from the saved file.
-`repos` may be an array of names, an
+time, and a project left on the defaults has no `release` block in the saved
+file. `repos` may be an array of names, an
 array of objects (`{"repo": "owner/name", ...overrides}`) or a keyed object; the
-panel keeps the existing shape and the overrides of repos that stay.
+page keeps the existing shape and the other repos' overrides, and turns a plain
+name list into objects only when this project actually overrides something
+(helpers in `frontend/src/lib/project-config.ts`).
 
 A valid `config.json` save triggers a graceful re-exec: jobs finish, state is
 saved, `syscall.Exec` replaces the process (same pid). Under `-embedded` the
@@ -776,14 +779,16 @@ and starts it again.
 
 ## 15. Web dashboard
 
-Loopback only. Routes: `/`, `/projects`, `/api/state`, `/api/issue`, `/api/logs`,
+Loopback only. Routes: `/`, `/projects`, `/projects/config`,
+`/api/state`, `/api/issue`, `/api/logs`,
 `/api/action` (approve/cancel), `/api/open-url` (open a dashboard link in the
 system browser), `/api/auth` (login status), `/api/auth/device` (POST starts
 Device Flow, GET polls), `/api/auth/token` (paste a PAT), `/api/config` (GET raw
 file + defaults, PUT
 validated save), `/api/projects` (GET the watched repos and the bot's role on
 each, POST `add`/`remove` one repo), `/api/detect` (installed agents, model list,
-optional proxy and repo-access probes), `/api/restart`, `/api/update` (GET checks
+optional proxy and repo-access probes; without a `repos` parameter the probe
+uses the watched list from the config file), `/api/restart`, `/api/update` (GET checks
 `releases/latest`, POST installs). The mutating routes require
 a JSON content type and a loopback `Origin`; `/api/config` runs
 `loadConfig` against a temp file before it writes, so an invalid agent, repo,
@@ -880,7 +885,7 @@ bar submits approve (and retry after `blocked`) on the first click, because it
 is the drawer's primary action; cancel keeps the native confirmation since it
 terminates work in progress. `app.css` also
 contains scroll chaining for the top layer. The settings button opens the
-dialog with four mutually exclusive tabs (login / repositories / config /
+dialog with three mutually exclusive tabs (login / config /
 updates), a scrolling body and a sticky action bar. One `role="tablist"` serves
 both layouts — a vertical column from `md` up and a single scrolling row below
 it — and drives the same selection; the tabs use the ARIA tabs pattern (tab
@@ -891,17 +896,10 @@ behaviour without a polyfill. The selected tab also carries a bar on its left
 edge (bottom edge in the narrow row) so the state is not signalled by colour
 alone.
 
-The repositories tab is per-project: a defaults strip shows the global agent,
-model and proxy with a button into the config tab, a project dropdown lists
-every watched repo (a repo with overrides is marked), and the card under it
-edits only the selected project — coding agent, model and language (each with
-a "follow global" choice that deletes the key) plus its scheduled release
-(`enabled`, `intervalDays`, `time`, a native `<input type="time">`). Adding a
-repo selects it; removing one falls back to the first. The add field accepts
-pasted URLs, drops duplicates and keeps the visible order, and the three
-`repos` shapes (array, array of objects, object keyed by name) are preserved:
-a plain name list is only rewritten as objects when some repo actually
-overrides something (helpers in `$lib/repos.ts`).
+The repositories no longer live in the settings dialog: it edits global keys
+only (agent, model, proxy, `webPort`, `selfUpdate`, `updateProxy`, `followMaster`)
+and passes the document's `repos` through untouched. Per-project options are on
+the project page below.
 
 The projects page (`/projects`, the board/projects switch in the masthead) is the dedicated place to
 add or remove a repository and to see whether the bot account can actually work
@@ -922,11 +920,29 @@ and restarts the daemon; remove keeps the other entries and their overrides.
 Both POST as `{action, repo}` and share `writeConfigDocument` with the settings
 save. Because the listener goes away for the restart, the page retries
 `/api/projects` until the new process answers instead of showing a daemon-down
-error.
+error. Every row links its name to `https://github.com/<repo>` through
+`openExternal` and carries a **Settings** entry into the project page.
+
+The project page (`/projects/config?repo=owner/name`) edits one project's
+overrides, outside the settings dialog: coding agent, model and language (each
+with a "follow global" choice that deletes the key) plus its scheduled release
+(`enabled`, `intervalDays`, `time`, a native `<input type="time">`, the `v`
+prefix switch). The query parameter carries the name because it contains a
+slash; an unknown repo shows a link back to the list. The header repeats the
+global agent and model so "follow global" is concrete. Saving goes through the
+same `PUT /api/config` as the settings dialog and retries `/api/config` until
+the restarted process answers, then re-seeds the form from the new file. The
+read/write helpers in `$lib/project-config.ts` touch only this repo's keys,
+delete the ones left on "follow global", drop an all-default release block,
+preserve every other override and unknown key, and keep the `repos` shape
+(array, array of objects or keyed object) — a plain name list only grows into
+objects when this project writes an override. The helpers are covered by
+`$lib/project-config.test.ts` under `npm run test`.
 
 The config tab holds the global defaults and system knobs: coding agent (the
 same select, populated from `/api/detect`, keeping a configured agent that is
-not installed), model, proxy, `webPort`, `selfUpdate` and `updateProxy`, and the
+not installed), model, proxy, `webPort`, `selfUpdate`, `followMaster` and
+`updateProxy`, and the
 updates tab carries the version card, the update buttons and the System card.
 The login tab is the GitHub login: it shows the one-time
 code and authorization link, polls `/api/auth/device`, and keeps a paste-token
@@ -1029,7 +1045,7 @@ keeps tests quiet. Notable coverage:
 | `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
-| `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation, `/api/update` payload, snapshot without a router |
+| `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation and its fallback to the configured repo list, `/api/update` payload, snapshot without a router |
 | `webprojects_test.go` | `/api/projects` role payload and access URL, add verifies GitHub first and leaves the file untouched on failure, remove keeps the other repos and their overrides, all three `repos` shapes, origin check |
 | `router_prlock_test.go` | one work job per PR at a time across the issue and PR keys, CI jobs skip the PR lock, key parsing |
 | `selfupdate_test.go` | version ordering, asset selection, mirror/digest parsing, archive extraction, checksum mismatch keeps the binary, `followMaster` keeps polling after a failed first read and retries the head read after a token rotation |
@@ -1045,7 +1061,9 @@ has its own tests for the directory migration and env fallback
 The dashboard is tested with its own toolchain: `npm --prefix frontend run check`
 (svelte-check), `npm --prefix frontend run test` (Node's test runner against
 `frontend/src/lib/utils.test.ts` for the pure helpers such as `formatStars`,
-plus `frontend/src/lib/repos.test.ts` for the repo-list normaliser) and
+`frontend/src/lib/repos.test.ts` for the repo-list normaliser and
+`frontend/src/lib/project-config.test.ts` for the per-project read/write rules)
+and
 `npm --prefix frontend run build`. Before changing styles,
 layout, tables, dialogs or theme handling, search the vendored
 `.agents/skills/modern-web-guidance/` skill (for example

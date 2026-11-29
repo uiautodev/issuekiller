@@ -108,19 +108,20 @@ and narrow layout; tasks can be filtered by project (a keyboard-friendly
 dropdown) or free text or hide finished/cancelled work, the console
 colours the log by level, and the header counts the tasks waiting for you
 (approval, merge or unblock), highlighting that number only when it is above
-zero. The settings panel has four tabs (login, repositories, config, updates)
-that show one card at a time. The repositories tab picks a project from a
-dropdown and edits only that project — coding agent, model, language and its
-release schedule — while a defaults strip shows the global agent, model and
-proxy; the config tab edits those global defaults (agent, model, proxy, update
-mirror, board port) and the updates tab shows the daemon's version, pid,
-identity, transport and config path. Any per-project field left on "follow
-global" keeps the override out of the config file. A separate **Projects** page
-(the 看板/项目 switch in the header, `/projects`) lists every watched repository
-instantly and checks the bot account's role in the background, adds or removes
-a project, and flags the repositories where the bot lacks Write (no PRs) or
-Admin (no webhook), with a direct link to the repository's collaborator
-settings. Add and remove keep the
+zero. The settings panel has three tabs (login, config, updates)
+that show one card at a time. The config tab edits the global defaults (agent,
+model, proxy, update mirror, board port), the updates tab shows the daemon's
+version, pid, identity, transport and config path, and per-project values stay
+out of the panel: each project has its own settings page. A separate
+**Projects** page (the 看板/项目 switch in the header, `/projects`) lists every
+watched repository instantly and checks the bot account's role in the
+background, adds or removes a project, and flags the repositories where the bot
+lacks Write (no PRs) or Admin (no webhook), with a direct link to the
+repository's collaborator settings. A project name opens the repository on
+GitHub, and its **Settings** entry opens `/projects/config?repo=owner/name`,
+which edits only that project: coding agent, model, language and its release
+schedule, each with a "follow global" choice that keeps the override out of the
+config file, plus a back link to the list. Add and remove keep the
 config file's existing shape, validate it like the settings save, and restart
 the daemon.
 The board is a
@@ -133,8 +134,10 @@ embed its build output, and a source build needs
 No terminal needed: download the desktop bundle from
 [Releases](https://github.com/uiautodev/issuekiller/releases) (macOS `.dmg`
 or `.app`, Linux tarball, Windows zip) and launch it. The window is the same
-dashboard, with a **Settings** panel for repos, coding agent, model, proxy, each
-project's release schedule and the release mirror, plus a version card that
+dashboard, with a **Settings** panel for the global coding agent, model, proxy
+and the release mirror, a **Projects** page that adds and removes repositories
+and a settings page per project for its agent, model, language and release
+schedule, plus a version card that
 checks and installs updates. Links open in your default browser, including from
 the desktop window. On first run it opens on the settings panel with the
 GitHub login on top (use a bot account, not your main account); closing the

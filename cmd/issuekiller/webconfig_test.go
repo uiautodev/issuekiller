@@ -407,6 +407,37 @@ func TestWebDetectReportsAgentsAndModels(t *testing.T) {
 	}
 }
 
+func TestWebDetectFallsBackToConfiguredRepos(t *testing.T) {
+	web, _ := newConfigTestWeb(t)
+	web.cfg.Repos = []RepoConfig{{FullName: "o/one"}, {FullName: "o/two"}}
+	oldAgents, oldModels, oldProxy, oldRepoCheck := wizardDetectAgents, wizardModelList, wizardDetectProxy, wizardRepoCheck
+	t.Cleanup(func() {
+		wizardDetectAgents, wizardModelList, wizardDetectProxy, wizardRepoCheck = oldAgents, oldModels, oldProxy, oldRepoCheck
+	})
+	wizardDetectAgents = func() []DetectedCodingAgent { return nil }
+	wizardModelList = func(string) []string { return nil }
+	wizardDetectProxy = func() string { return "" }
+	var asked []string
+	wizardRepoCheck = func(_ *Proxy, repos []string) ([]repoAccessInfo, error) {
+		asked = repos
+		return []repoAccessInfo{{Repo: repos[0], Permission: "write"}, {Repo: repos[1], Permission: "read"}}, nil
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/api/detect", nil)
+	recorder := httptest.NewRecorder()
+	web.handleDetect(recorder, request)
+	var payload detectPayload
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 2 || asked[0] != "o/one" || asked[1] != "o/two" {
+		t.Fatalf("probed repos = %v, want the configured list", asked)
+	}
+	if len(payload.Repos) != 2 || payload.Repos[0].Permission != "write" {
+		t.Fatalf("payload = %+v", payload)
+	}
+}
+
 func TestWebUpdateReportsAvailableRelease(t *testing.T) {
 	web, _ := newConfigTestWeb(t)
 	web.version = "v1.0.0"

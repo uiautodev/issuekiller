@@ -5,6 +5,7 @@
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import Plus from '@lucide/svelte/icons/plus';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+	import Settings2 from '@lucide/svelte/icons/settings-2';
 	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
 	import ShieldX from '@lucide/svelte/icons/shield-x';
@@ -369,7 +370,16 @@
 						<div class="flex flex-wrap items-center gap-x-3 gap-y-2">
 							<h3 class="flex min-w-0 items-center gap-2 font-mono text-sm font-semibold">
 								<FolderGit class="size-4 flex-none text-muted-foreground" aria-hidden="true" />
-								<span class="break-words">{repo.name}</span>
+								<button
+									type="button"
+									class="inline-flex min-w-0 items-center gap-1.5 text-left underline-offset-4 hover:underline"
+									aria-label={t('projects.openRepo', { repo: repo.name })}
+									onclick={() => openExternal('https://github.com/' + repo.name)}
+									data-testid="project-open"
+								>
+									<span class="break-words">{repo.name}</span>
+									<ExternalLink class="size-3.5 flex-none text-muted-foreground" aria-hidden="true" />
+								</button>
 							</h3>
 							{#if checked}
 								<span
@@ -398,18 +408,27 @@
 									{t('projects.checking')}
 								</span>
 							{/if}
-							<Button
-								variant="destructive"
-								size="sm"
-								class="ml-auto"
-								aria-label={t('projects.removeAria', { repo: repo.name })}
-								disabled={busy !== ''}
-								onclick={() => openRemove(repo)}
-								data-testid="project-remove"
-							>
-								<Trash2 class="size-3.5" aria-hidden="true" />
-								{t('projects.remove')}
-							</Button>
+							<div class="ml-auto flex flex-none items-center gap-2">
+								<a
+									href={'/projects/config?repo=' + encodeURIComponent(repo.name)}
+									class="inline-flex h-8 items-center gap-1.5 rounded-md border border-input bg-background px-3 text-sm font-medium whitespace-nowrap transition-colors hover:bg-accent hover:text-accent-foreground"
+									data-testid="project-settings"
+								>
+									<Settings2 class="size-3.5" aria-hidden="true" />
+									{t('projects.settings')}
+								</a>
+								<Button
+									variant="destructive"
+									size="sm"
+									aria-label={t('projects.removeAria', { repo: repo.name })}
+									disabled={busy !== ''}
+									onclick={() => openRemove(repo)}
+									data-testid="project-remove"
+								>
+									<Trash2 class="size-3.5" aria-hidden="true" />
+									{t('projects.remove')}
+								</Button>
+							</div>
 						</div>
 
 						<dl

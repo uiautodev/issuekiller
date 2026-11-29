@@ -426,22 +426,43 @@ func (w *webServer) handleDetect(rw http.ResponseWriter, req *http.Request) {
 			if len(repos) > 10 {
 				repos = repos[:10]
 			}
-			proxy, proxyErr := parseProxy(w.cfg.Proxy)
-			if proxyErr != nil {
-				payload.Error = proxyErr.Error()
-			} else if results, checkErr := wizardRepoCheck(proxy, repos); checkErr != nil {
-				payload.Error = checkErr.Error()
-			} else {
-				for _, result := range results {
-					payload.Repos = append(payload.Repos, detectRepo{
-						Repo: result.Repo, Permission: result.Permission,
-						WebhookReady: result.WebhookReady, Error: result.Err,
-					})
-				}
+			w.probeDetectRepos(&payload, repos)
+		}
+	} else if len(w.cfg.Repos) > 0 {
+		// The settings panel no longer carries the repo list (per-project
+		// options live on the projects page), so the probe reads the watched
+		// repos from the config instead of asking the page for them.
+		repos := make([]string, 0, len(w.cfg.Repos))
+		for _, repo := range w.cfg.Repos {
+			repos = append(repos, repo.FullName)
+			if len(repos) == 10 {
+				break
 			}
 		}
+		w.probeDetectRepos(&payload, repos)
 	}
 	w.writeJSON(rw, http.StatusOK, payload)
+}
+
+// probeDetectRepos fills payload.Repos with the bot's role per repository and
+// keeps every failure in payload.Error, so the dropdowns still render.
+func (w *webServer) probeDetectRepos(payload *detectPayload, repos []string) {
+	proxy, proxyErr := parseProxy(w.cfg.Proxy)
+	if proxyErr != nil {
+		payload.Error = proxyErr.Error()
+		return
+	}
+	results, checkErr := wizardRepoCheck(proxy, repos)
+	if checkErr != nil {
+		payload.Error = checkErr.Error()
+		return
+	}
+	for _, result := range results {
+		payload.Repos = append(payload.Repos, detectRepo{
+			Repo: result.Repo, Permission: result.Permission,
+			WebhookReady: result.WebhookReady, Error: result.Err,
+		})
+	}
 }
 
 func (w *webServer) handleRestart(rw http.ResponseWriter, req *http.Request) {

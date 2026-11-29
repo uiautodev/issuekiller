@@ -1,7 +1,5 @@
 <script lang="ts">
 	import X from '@lucide/svelte/icons/x';
-	import Plus from '@lucide/svelte/icons/plus';
-	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import {
 		getAuth,
@@ -19,17 +17,7 @@
 	import { dashboard } from '#lib/dashboard.svelte.ts';
 	import { showModalDialog } from '#lib/dialog.ts';
 	import { t } from '#lib/i18n.svelte.ts';
-	import {
-		addRepoNames,
-		mutableRepoEntry,
-		parseRepoNames,
-		repoCodingAgent,
-		repoEntry,
-		repoObjects,
-		repoString,
-		removeRepoName,
-		setRepoStrings
-	} from '#lib/repos.ts';
+	import { FALLBACK_AGENTS } from '#lib/project-config.ts';
 	import type {
 		AuthPayload,
 		ConfigPayload,
@@ -47,41 +35,12 @@
 		kind: 'idle' | 'ok' | 'fail';
 	}
 
-	interface RepoDraft {
-		agent: string;
-		model: string;
-		language: string;
-		releaseEnabled: boolean;
-		releaseInterval: string;
-		releaseTime: string;
-		releaseVPrefix: boolean;
-	}
-
-	interface ReleaseValue {
-		enabled: boolean;
-		intervalDays: number;
-		time: string;
-		vPrefix: boolean;
-	}
-
-	// HH:MM in 24-hour form; the browser's time input only emits this, but a
-	// config edited by hand may not.
-	const RELEASE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
-	const RELEASE_DEFAULT_TIME = '09:00';
-
-	const AGENT_FALLBACK = [
-		{ id: 'opencode', name: 'opencode' },
-		{ id: 'claude', name: 'Claude Code' },
-		{ id: 'codex', name: 'Codex CLI' }
-	];
-
 	// The dialog is a tab interface, not one scrolling page: only the selected
 	// section is visible, and the vertical nav plus the horizontal row on narrow
 	// screens are one tablist driving the same `tab` value. Selection follows
 	// focus, as for native tabs.
 	const TABS = [
 		{ id: 'auth', label: 'settings.navAuth' },
-		{ id: 'repos', label: 'settings.navRepos' },
 		{ id: 'config', label: 'settings.navConfig' },
 		{ id: 'update', label: 'settings.navUpdate' }
 	] as const;
@@ -97,14 +56,6 @@
 	let configVersion = $state('–');
 	let configProblem = $state('');
 
-	let repoText = $state('');
-	let repoDraft = $state('');
-	// One draft per watched repo, keyed by name. The repo tab shows the
-	// selected one; the others keep their edits while switching, and saving
-	// writes all of them so removing a repo never drops another repo's rows.
-	// An empty agent/model/language means "follow the global value".
-	let drafts = $state<Record<string, RepoDraft>>({});
-	let selectedRepo = $state('');
 	let form = $state({ agent: 'opencode', model: '', proxy: '', webPort: '0', updateProxy: '', selfUpdate: false, followMaster: false });
 
 	let agents = $state<{ id: string; name?: string; version?: string }[]>([]);
@@ -155,9 +106,8 @@
 		selectTab(TABS[next].id);
 	}
 
-	let repoNames = $derived(parseRepoNames(repoText));
 	let agentOptions = $derived.by<{ id: string; version?: string }[]>(() =>
-		agents.length ? agents : AGENT_FALLBACK
+		agents.length ? agents : FALLBACK_AGENTS
 	);
 	let agentSelectOptions = $derived.by(() => {
 		const options = agentOptions.map((agent) => ({
@@ -172,258 +122,10 @@
 		return options;
 	});
 
-	// A repo row starts with "follow global"; a repo may still name an agent
-	// this machine does not have, so that value stays selectable too.
-	function repoAgentOptions(agent: string) {
-		const options = [{ value: '', label: t('settings.agentFollowGlobal') }, ...agentSelectOptions];
-		if (agent && !options.some((option) => option.value === agent)) {
-			options.push({ value: agent, label: agent });
-		}
-		return options;
-	}
-
-	function parseRepos(text: string): string[] {
-		const names = parseRepoNames(text);
-		if (!names.length) throw new Error(t('settings.repoRequired'));
-		return names;
-	}
-
 	function pick(doc: Record<string, unknown>, key: string, fallback: unknown): unknown {
 		if (doc[key] !== undefined) return doc[key];
 		if (configDefaults[key] !== undefined) return configDefaults[key];
 		return fallback;
-	}
-
-	function repoList(doc: Record<string, unknown>): string[] {
-		const value = doc.repos;
-		if (Array.isArray(value)) {
-			return value
-				.map((item) =>
-					typeof item === 'string' ? item : item && typeof item === 'object' ? (item as { repo?: string }).repo : ''
-				)
-				.filter((name): name is string => Boolean(name));
-		}
-		if (value && typeof value === 'object') return Object.keys(value).sort();
-		return [];
-	}
-
-	// Repos may be a plain array, an array of objects with overrides, or an
-	// object keyed by name. Keep the overrides of repos that stay, and only
-	// add/remove names.
-	function setRepoList(doc: Record<string, unknown>, names: string[]): void {
-		const original = doc.repos;
-		if (Array.isArray(original) && original.some((item) => item && typeof item === 'object')) {
-			const byName = new Map<string, Record<string, unknown>>();
-			for (const item of original) {
-				if (item && typeof item === 'object' && typeof (item as { repo?: string }).repo === 'string') {
-					byName.set((item as { repo: string }).repo, { ...(item as Record<string, unknown>) });
-				}
-			}
-			doc.repos = names.map((name) => {
-				const existing = byName.get(name);
-				return existing ? { ...existing, repo: name } : { repo: name };
-			});
-			return;
-		}
-		if (!original || Array.isArray(original)) {
-			doc.repos = names;
-			return;
-		}
-		const next: Record<string, unknown> = {};
-		for (const name of names) {
-			const existing = (original as Record<string, unknown>)[name];
-			next[name] = existing && typeof existing === 'object' ? existing : {};
-		}
-		doc.repos = next;
-	}
-
-	function releaseDefaults(): ReleaseValue {
-		const defaults =
-			(configDefaults.release as
-				| { enabled?: boolean; intervalDays?: number; time?: string; vPrefix?: boolean }
-				| undefined) || {};
-		const interval = Number(defaults.intervalDays);
-		return {
-			enabled: defaults.enabled === true,
-			intervalDays: Number.isInteger(interval) && interval >= 1 ? interval : 1,
-			time:
-				typeof defaults.time === 'string' && RELEASE_TIME.test(defaults.time)
-					? defaults.time
-					: RELEASE_DEFAULT_TIME,
-			vPrefix: defaults.vPrefix !== false
-		};
-	}
-
-	function releaseValue(doc: Record<string, unknown>, name: string): ReleaseValue {
-		const base = releaseDefaults();
-		const entry = repoEntry(doc.repos, name);
-		const release =
-			entry && entry.release && typeof entry.release === 'object'
-				? (entry.release as Record<string, unknown>)
-				: {};
-		const interval = Number(release.intervalDays);
-		return {
-			enabled: release.enabled === true,
-			intervalDays: Number.isInteger(interval) && interval >= 1 ? interval : base.intervalDays,
-			time:
-				typeof release.time === 'string' && RELEASE_TIME.test(release.time)
-					? release.time
-					: base.time,
-			vPrefix: typeof release.vPrefix === 'boolean' ? release.vPrefix : base.vPrefix
-		};
-	}
-
-	function releaseIsSet(value: ReleaseValue, defaults: ReleaseValue): boolean {
-		return (
-			value.enabled ||
-			Number(value.intervalDays) !== defaults.intervalDays ||
-			value.time !== defaults.time ||
-			value.vPrefix !== defaults.vPrefix
-		);
-	}
-
-	// draftFromConfig seeds a draft from the saved config: an empty agent,
-	// model or language means the repo follows the global value and the key
-	// stays out of the file.
-	function draftFromConfig(doc: Record<string, unknown>, name: string): RepoDraft {
-		const release = releaseValue(doc, name);
-		return {
-			agent: repoCodingAgent(doc.repos, name),
-			model: repoString(doc.repos, name, 'model'),
-			language: repoString(doc.repos, name, 'language'),
-			releaseEnabled: release.enabled,
-			releaseInterval: String(release.intervalDays),
-			releaseTime: release.time,
-			releaseVPrefix: release.vPrefix
-		};
-	}
-
-	function draftRelease(draft: RepoDraft): ReleaseValue {
-		return {
-			enabled: draft.releaseEnabled,
-			intervalDays: Number(draft.releaseInterval),
-			time: draft.releaseTime,
-			vPrefix: draft.releaseVPrefix
-		};
-	}
-
-	// draftIsCustom marks a repo that overrides at least one default, so the
-	// project dropdown can show which projects carry their own settings.
-	function draftIsCustom(draft: RepoDraft): boolean {
-		return Boolean(
-			draft.agent.trim() ||
-				draft.model.trim() ||
-				draft.language.trim() ||
-				releaseIsSet(draftRelease(draft), releaseDefaults())
-		);
-	}
-
-	let repoSelectOptions = $derived(
-		repoNames.map((name) => {
-			const draft = drafts[name];
-			return {
-				value: name,
-				label: draft && draftIsCustom(draft) ? name + ' · ' + t('settings.repoCustom') : name
-			};
-		})
-	);
-
-	const LANGUAGE_OPTIONS = [
-		{ value: '', label: 'settings.agentFollowGlobal' },
-		{ value: 'auto', label: 'settings.languageAuto' },
-		{ value: 'zh', label: 'settings.languageZH' },
-		{ value: 'en', label: 'settings.languageEN' }
-	] as const;
-
-	let languageOptions = $derived(
-		LANGUAGE_OPTIONS.map((option) => ({ value: option.value, label: t(option.label) }))
-	);
-
-	// applyRepoDrafts writes every repo's overrides and drops the keys that
-	// follow the global value. A plain name list only turns into objects when
-	// at least one repo actually overrides something, so an untouched config
-	// keeps its compact shape.
-	function applyRepoDrafts(doc: Record<string, unknown>, names: string[]): void {
-		const defaults = releaseDefaults();
-		const values = names.map(
-			(name) => [name, drafts[name] ?? draftFromConfig(doc, name)] as const
-		);
-		const custom = values.some(([, draft]) => draftIsCustom(draft));
-		if (custom) repoObjects(doc, names);
-		// The three string fields share one writer so "follow global" always
-		// deletes the key instead of pinning today's value.
-		const byDraft = (field: 'agent' | 'model' | 'language') =>
-			Object.fromEntries(values.map(([name, draft]) => [name, draft[field]]));
-		setRepoStrings(doc, names, 'codingAgent', byDraft('agent'));
-		setRepoStrings(doc, names, 'model', byDraft('model'));
-		setRepoStrings(doc, names, 'language', byDraft('language'));
-		for (const [name, draft] of values) {
-			const entry = mutableRepoEntry(doc, name);
-			if (!entry) continue;
-			const release = draftRelease(draft);
-			if (!releaseIsSet(release, defaults)) {
-				delete entry.release;
-				continue;
-			}
-			const interval = Number(release.intervalDays);
-			const value: Record<string, unknown> = {
-				enabled: Boolean(release.enabled),
-				intervalDays: Number.isInteger(interval) && interval >= 1 ? interval : defaults.intervalDays
-			};
-			// The default time stays implicit; only a deliberate schedule is
-			// written, so later default changes still reach these repos.
-			if (release.time && release.time !== defaults.time) value.time = release.time;
-			// Same for the tag prefix: only a repo that turned the v off
-			// carries the key, so the default stays implicit.
-			if (release.vPrefix !== defaults.vPrefix) value.vPrefix = release.vPrefix;
-			entry.release = value;
-		}
-	}
-
-	// draftProblem returns the i18n key of the first invalid field, or an empty
-	// string. The time input cannot produce a bad value, but a pasted or
-	// restored draft can, and the PUT would reject it anyway.
-	function draftProblem(names: string[]): string {
-		for (const name of names) {
-			const draft = drafts[name];
-			if (!draft) continue;
-			if (!Number.isInteger(Number(draft.releaseInterval)) || Number(draft.releaseInterval) < 1) {
-				return 'settings.releaseIntervalInvalid';
-			}
-			if (draft.releaseTime && !RELEASE_TIME.test(draft.releaseTime)) {
-				return 'settings.releaseTimeInvalid';
-			}
-		}
-		return '';
-	}
-
-	// syncDrafts keeps edits already entered for repos that stay in the list,
-	// seeds new names from the saved config and keeps the selected project
-	// valid while the list is edited.
-	function syncDrafts(): void {
-		const names = parseRepoNames(repoText);
-		const next: Record<string, RepoDraft> = {};
-		for (const name of names) next[name] = drafts[name] ?? draftFromConfig(configDoc, name);
-		drafts = next;
-		if (!names.includes(selectedRepo)) selectedRepo = names[0] ?? '';
-	}
-
-	// The list and the text field share repoText; adding or removing a name
-	// rebuilds it so saving keeps using the same parser and order.
-	function addRepo(): void {
-		const next = addRepoNames(repoText, repoDraft);
-		repoDraft = '';
-		if (next === repoNames.join('\n')) return;
-		repoText = next;
-		syncDrafts();
-		// Show the project that was just added instead of the first one.
-		const names = parseRepoNames(next);
-		selectedRepo = names[names.length - 1] ?? selectedRepo;
-	}
-
-	function removeRepo(name: string): void {
-		repoText = removeRepoName(repoText, name);
-		syncDrafts();
 	}
 
 	function setFeedback(message: string, kind: Feedback['kind'] = 'idle'): void {
@@ -440,11 +142,6 @@
 		configPath = data.path + (data.exists ? '' : ' · ' + t('settings.newFile'));
 		configVersion = data.version || '–';
 		configProblem = data.configError || data.error || '';
-		repoText = repoList(configDoc).join('\n');
-		const names = repoList(configDoc);
-		drafts = {};
-		for (const name of names) drafts[name] = draftFromConfig(configDoc, name);
-		selectedRepo = names[0] ?? '';
 		// Open on the login tab while there is no usable config; everything
 		// else starts on the config tab. A manual reload keeps the open tab.
 		if (!tabInitialised) {
@@ -474,23 +171,11 @@
 		}
 	}
 
+	// The panel owns the global keys only: per-repo overrides are edited on
+	// /projects/config, so the document's `repos` is passed through untouched.
 	async function saveSettings(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 		const doc = JSON.parse(JSON.stringify(configDoc || {})) as Record<string, unknown>;
-		let repos: string[];
-		try {
-			repos = parseRepos(repoText);
-		} catch (err) {
-			formError(err instanceof Error ? err.message : String(err));
-			return;
-		}
-		const problem = draftProblem(repos);
-		if (problem) {
-			formError(t(problem));
-			return;
-		}
-		setRepoList(doc, repos);
-		applyRepoDrafts(doc, repos);
 		const assign = (key: string, value: unknown) => {
 			if (value === '' || value === null || value === undefined) delete doc[key];
 			else doc[key] = value;
@@ -523,13 +208,9 @@
 		busy = 'detect';
 		setFeedback(t('settings.detecting'));
 		try {
+			// The repo probe reads the watched list from the config file, so the
+			// panel only asks for the selected agent, the models and the proxy.
 			const params = new URLSearchParams({ agent: form.agent || '', proxy: '1' });
-			try {
-				const repos = parseRepos(repoText);
-				if (repos.length) params.set('repos', repos.join(','));
-			} catch {
-				/* no repos yet: agents/models still work */
-			}
 			const data = (await getDetect(params)) as DetectPayload;
 			agents = data.agents || [];
 			models = data.models || [];
@@ -830,205 +511,6 @@
 							</Button>
 						</div>
 					</details>
-				</div>
-
-				<div
-					id="settings-repos"
-					role="tabpanel"
-					aria-labelledby="settings-tab-repos"
-					hidden={tab !== 'repos'}
-					class="flex flex-col gap-3"
-					data-testid="repos-panel"
-				>
-					<h3 class="band-title mb-2">{t('settings.navRepos')}</h3>
-
-					<!-- The global values every project inherits; editing them lives
-					     in the config tab so there is only one source of truth. -->
-					<div
-						class="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2"
-						data-testid="repos-defaults"
-					>
-						<div class="min-w-0 flex-1">
-							<div class="text-xs tracking-[0.04em] text-muted-foreground">
-								{t('settings.repoDefaults')}
-							</div>
-							<div class="truncate text-sm" data-testid="repos-defaults-value">
-								{form.agent}
-								{form.model ? ' · ' + form.model : ''}
-								{form.proxy ? ' · ' + form.proxy : ''}
-							</div>
-						</div>
-						<Button type="button" variant="ghost" size="sm" onclick={() => selectTab('config')}>
-							{t('settings.repoDefaultsEdit')}
-						</Button>
-					</div>
-
-					<div class="flex flex-col gap-1">
-						<span class="text-xs tracking-[0.04em] text-muted-foreground">
-							{t('settings.repoSelect')}
-						</span>
-						<div class="flex flex-wrap items-center gap-2">
-							<Select
-								options={repoSelectOptions}
-								label={t('settings.repoSelect')}
-								placeholder={t('settings.repoSelectPlaceholder')}
-								testid="repo-select"
-								class="min-w-[200px] flex-1"
-								bind:value={selectedRepo}
-							/>
-							<Button
-								type="button"
-								variant="outline"
-								class="flex-none text-muted-foreground hover:text-destructive"
-								disabled={!selectedRepo}
-								onclick={() => removeRepo(selectedRepo)}
-								data-testid="repo-delete"
-							>
-								<Trash2 class="size-4" aria-hidden="true" />
-								{t('settings.repoDelete')}
-							</Button>
-						</div>
-					</div>
-
-					{#if selectedRepo && drafts[selectedRepo]}
-						<div
-							class="flex flex-col rounded-lg border"
-							data-testid="repo-card"
-							data-repo={selectedRepo}
-						>
-							<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 border-b border-border/60 bg-muted/40 px-3 py-2">
-								<span class="text-sm font-medium">{selectedRepo}</span>
-								<span class="text-xs text-muted-foreground">· {t('settings.repoCardHint')}</span>
-							</div>
-							<div class="flex flex-col gap-3 p-3">
-								<div class="flex flex-wrap gap-3">
-									<div class="flex min-w-[150px] flex-1 flex-col gap-1">
-										<span class="text-xs tracking-[0.04em] text-muted-foreground">
-											{t('settings.agent')}
-										</span>
-										<Select
-											options={repoAgentOptions(drafts[selectedRepo].agent)}
-											label={t('settings.repoAgent', { repo: selectedRepo })}
-											testid="repo-agent"
-											bind:value={drafts[selectedRepo].agent}
-										/>
-									</div>
-									<label class="flex min-w-[150px] flex-1 flex-col gap-1">
-										<span class="text-xs tracking-[0.04em] text-muted-foreground">
-											{t('settings.model')}
-										</span>
-										<Input
-											list="repo-models"
-											spellcheck="false"
-											placeholder={form.model
-												? t('settings.repoFollowWith', { value: form.model })
-												: t('settings.repoModelHint')}
-											data-testid="repo-model"
-											bind:value={drafts[selectedRepo].model}
-										/>
-									</label>
-									<div class="flex min-w-[140px] flex-1 flex-col gap-1">
-										<span class="text-xs tracking-[0.04em] text-muted-foreground">
-											{t('settings.language')}
-										</span>
-										<Select
-											options={languageOptions}
-											label={t('settings.language')}
-											testid="repo-language"
-											bind:value={drafts[selectedRepo].language}
-										/>
-									</div>
-								</div>
-
-								<div
-									class="flex flex-col gap-2 border-t border-border/60 pt-3"
-									data-testid="repo-release-card"
-								>
-									<div class="flex flex-wrap items-baseline gap-2.5">
-										<span class="text-xs tracking-[0.04em] text-muted-foreground">
-											{t('settings.release')}
-										</span>
-										<small class="text-xs text-muted-foreground">{t('settings.releaseHint')}</small>
-									</div>
-									<div class="flex flex-wrap items-end gap-2.5">
-										<label class="flex items-center gap-1.5 pb-1 text-2xs text-muted-foreground">
-											<input
-												type="checkbox"
-												class="accent-phase-work"
-												data-testid="repo-release-enabled"
-												bind:checked={drafts[selectedRepo].releaseEnabled}
-											/>
-											{t('settings.releaseEnabled')}
-										</label>
-										<label class="flex items-center gap-1.5 pb-1 text-2xs text-muted-foreground">
-											<input
-												type="checkbox"
-												class="accent-phase-work"
-												data-testid="repo-release-vprefix"
-												bind:checked={drafts[selectedRepo].releaseVPrefix}
-											/>
-											{t('settings.releaseVPrefix')}
-										</label>
-										<label class="flex flex-col gap-1 text-2xs tracking-[0.03em] text-muted-foreground">
-											{t('settings.releaseInterval')}
-											<input
-												type="number"
-												min="1"
-												step="1"
-												class="h-9 w-20 rounded-md border border-input bg-transparent px-2 text-sm"
-												bind:value={drafts[selectedRepo].releaseInterval}
-											/>
-										</label>
-										<label class="flex flex-col gap-1 text-2xs tracking-[0.03em] text-muted-foreground">
-											{t('settings.releaseTime')}
-											<input
-												type="time"
-												class="h-9 w-[7.5rem] rounded-md border border-input bg-transparent px-2 text-sm"
-												bind:value={drafts[selectedRepo].releaseTime}
-											/>
-										</label>
-									</div>
-								</div>
-							</div>
-						</div>
-					{:else}
-						<p
-							class="m-0 rounded-lg border border-dashed px-3 py-4 text-sm text-muted-foreground"
-							data-testid="repos-empty"
-						>
-							{t('settings.reposEmpty')}
-						</p>
-					{/if}
-
-					<div class="flex flex-col gap-1 border-t border-border/60 pt-3">
-						<span class="text-xs tracking-[0.04em] text-muted-foreground">
-							{t('settings.repoAddTitle')}
-						</span>
-						<div class="flex items-center gap-2">
-							<Input
-								spellcheck="false"
-								placeholder={t('settings.repoAddPlaceholder')}
-								aria-label={t('settings.repoAdd')}
-								data-testid="repo-add-input"
-								bind:value={repoDraft}
-								onkeydown={(event) => {
-									if (event.key !== 'Enter') return;
-									event.preventDefault();
-									addRepo();
-								}}
-							/>
-							<Button type="button" variant="outline" onclick={addRepo} data-testid="repo-add">
-								<Plus class="size-4" aria-hidden="true" />
-								{t('settings.repoAdd')}
-							</Button>
-						</div>
-					</div>
-
-					<datalist id="repo-models">
-						{#each models as model (model)}
-							<option value={model}></option>
-						{/each}
-					</datalist>
 				</div>
 
 				<div

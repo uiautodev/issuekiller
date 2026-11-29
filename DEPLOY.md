@@ -169,9 +169,10 @@ Open the DMG and drag the app onto `/Applications`, or unzip the archive and
 launch it. On first run there is no config, so the window opens on the
 settings panel with the GitHub login on top: use **Log in with GitHub** with a
 bot account (the device code and authorization link are shown in the panel),
-then fill in repos, coding agent, model, proxy (and optionally the update
-mirror `gh-proxy.com`), save, and the engine restarts with it. Closing the
-window stops the engine — nothing is left in the background.
+then add your repositories on the Projects page and fill in the global coding
+agent, model and proxy (and optionally the update
+mirror `gh-proxy.com`) in the settings panel; save, and the engine restarts with
+it. Closing the window stops the engine — nothing is left in the background.
 Links in the dashboard open in the system browser, including when the window
 is the embedded desktop one.
 
