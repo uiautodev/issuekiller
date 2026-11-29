@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -20,6 +21,12 @@ const (
 	stdoutRecordLimit = 8 << 20 // a single stdout record, not the whole stream
 	stderrRecordLimit = 2 << 20
 	runnerDrainGrace  = 5 * time.Second
+
+	// agentStderrLimit is how much of the flattened stderr tail goes into the
+	// exit error. blockIssue pastes that error into the issue comment with no
+	// length check, and a failed PostComment is only logged, so an unbounded
+	// tail would block the issue with no comment at all.
+	agentStderrLimit = 2000
 
 	// runnerStallTimeout is how long a streaming agent CLI may stay silent
 	// before it is treated as wedged. A tool call can hang forever (a browser
@@ -347,7 +354,15 @@ func runProcess(ctx context.Context, binary string, args []string, opts RunnerOp
 		return result, fmt.Errorf("coding agent stalled: no output for %s, killed the process tree", opts.StallTimeout)
 	}
 	if waitErr != nil {
-		return result, &agentExitError{code: result.Code, stderr: tailString(result.Stderr, 20)}
+		// The 20-line tail is kept for its content, then flattened and capped:
+		// blockIssue pastes the error into a public comment with no length
+		// check, and 20 records of stderrRecordLimit each would exceed GitHub's
+		// 65536-character limit, leaving the issue blocked with no comment.
+		return result, &agentExitError{
+			code:   result.Code,
+			signal: exitSignal(cmd.ProcessState),
+			stderr: oneLine(sanitize(tailString(result.Stderr, 20)), agentStderrLimit),
+		}
 	}
 	if err := firstPlaybackError(stdoutScanErr, stderrScanErr); err != nil {
 		return result, fmt.Errorf("read coding agent output: %w", err)
@@ -373,14 +388,37 @@ func firstPlaybackError(errs ...error) error {
 // before it hung must not be glued onto them, it would read as the cause.
 type agentExitError struct {
 	code   int
+	signal int // >0 when the CLI was killed by a signal instead of exiting
 	stderr string
 }
 
 func (e *agentExitError) Error() string {
-	if e.stderr == "" {
-		return fmt.Sprintf("coding agent exited %d (no stderr)", e.code)
+	head := fmt.Sprintf("coding agent exited %d", e.code)
+	if e.signal != 0 {
+		// ExitCode is -1 for a signal death (the OOM killer, `docker stop`),
+		// and "exited -1" is exactly the "looks like a runner bug" symptom this
+		// error exists to remove.
+		head = fmt.Sprintf("coding agent killed by signal %d", e.signal)
 	}
-	return fmt.Sprintf("coding agent exited %d: %s", e.code, e.stderr)
+	if e.stderr == "" {
+		return head + " (no stderr)"
+	}
+	return head + ": " + e.stderr
+}
+
+// exitSignal reports the signal that killed the process, or 0 when the CLI
+// exited on its own. os.ProcessState.ExitCode is -1 for a signal death on unix;
+// Windows has no equivalent, so Signaled is checked before the code is
+// replaced and its own exit codes are left alone.
+func exitSignal(state *os.ProcessState) int {
+	if state == nil || state.ExitCode() >= 0 {
+		return 0
+	}
+	status, ok := state.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() {
+		return 0
+	}
+	return int(status.Signal())
 }
 
 // withAgentError adds the failure the CLI reported on its JSON event stream to
@@ -396,7 +434,15 @@ func withAgentError(err error, errText string) error {
 	if !errors.As(err, &exitErr) {
 		return err
 	}
-	detail := oneLine(errText, 500)
+	if exitErr.signal != 0 {
+		// A kill is the cause; an event error from before it would point the
+		// operator at the provider.
+		return err
+	}
+	// Redact before the cut: a 500-rune boundary inside a token leaves a prefix
+	// too short for sanitize's {20,} patterns to match, and the text lands in a
+	// public comment.
+	detail := oneLine(sanitize(errText), 500)
 	if detail == "" || strings.Contains(err.Error(), detail) {
 		return err
 	}

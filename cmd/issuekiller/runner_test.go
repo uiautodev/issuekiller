@@ -401,6 +401,59 @@ func TestRunProcessExitKeepsStderr(t *testing.T) {
 	}
 }
 
+// The stderr half of the same message lands in the public comment too, so it is
+// flattened and capped: 20 lines of up to stderrRecordLimit would push the
+// comment over GitHub's limit and blockIssue posts nothing.
+func TestRunProcessStderrIsFlattenedAndCapped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	script := `i=1; while [ $i -le 25 ]; do echo "line $i" >&2; i=$((i+1)); done; exit 4`
+	_, err := runProcess(context.Background(), "sh", []string{"-c", script}, RunnerOptions{Timeout: 30 * time.Second}, nil)
+	if err == nil {
+		t.Fatal("expected an exit error")
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("err = %q, want a single line", err)
+	}
+	if !strings.Contains(err.Error(), "line 25") {
+		t.Fatalf("err = %q, want the tail of the stderr", err)
+	}
+	if strings.Contains(err.Error(), "line 5 ") {
+		t.Fatalf("err = %q, want only the last 20 lines", err)
+	}
+
+	_, err = runProcess(context.Background(), "sh", []string{"-c", "head -c 5000 /dev/zero | tr '\\0' x >&2; exit 5"}, RunnerOptions{Timeout: 30 * time.Second}, nil)
+	if err == nil {
+		t.Fatal("expected an exit error")
+	}
+	if got := len([]rune(err.Error())); got > agentStderrLimit+100 {
+		t.Fatalf("error is %d runes, want it capped near %d", got, agentStderrLimit)
+	}
+	if !strings.HasSuffix(err.Error(), "…") {
+		t.Fatalf("err = %q, want a truncation marker", err)
+	}
+}
+
+// A CLI killed by a signal (the OOM killer, `docker stop`) must not render as
+// "exited -1": that reads like a runner bug and hides the kill.
+func TestRunProcessKilledBySignal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh and SIGKILL")
+	}
+	_, err := runProcess(context.Background(), "sh", []string{"-c", "kill -9 $$"}, RunnerOptions{Timeout: 30 * time.Second}, nil)
+	if err == nil {
+		t.Fatal("expected an exit error")
+	}
+	if got, want := err.Error(), "coding agent killed by signal 9 (no stderr)"; got != want {
+		t.Fatalf("err = %q, want %q", got, want)
+	}
+	var exitErr *agentExitError
+	if !errors.As(err, &exitErr) || exitErr.signal != 9 {
+		t.Fatalf("err = %v, want an agentExitError carrying the signal", err)
+	}
+}
+
 func TestWithAgentError(t *testing.T) {
 	if err := withAgentError(nil, "boom"); err != nil {
 		t.Fatalf("nil error must stay nil, got %v", err)
@@ -447,6 +500,24 @@ func TestWithAgentError(t *testing.T) {
 	err = withAgentError(exitErr, strings.Repeat("x", 900))
 	if got := len([]rune(err.Error())); got > 600 {
 		t.Fatalf("error is %d runes, want it capped", got)
+	}
+
+	// Redaction runs before the cut: a token at the 500-rune boundary must not
+	// lose the tail its {20,} pattern needs and leak a prefix into the comment.
+	token := "ghp_" + strings.Repeat("A", 30)
+	err = withAgentError(exitErr, strings.Repeat("x", 495)+token)
+	if strings.Contains(err.Error(), "ghp_") || strings.Contains(err.Error(), "AAAA") {
+		t.Fatalf("err = %q, want the token redacted before truncation", err)
+	}
+	if !strings.Contains(err.Error(), "[REDA") {
+		t.Fatalf("err = %q, want the redaction marker at the cut", err)
+	}
+
+	// A kill is the cause of the stage failing, whatever the event stream said
+	// before it: the detail is not glued on.
+	killed := &agentExitError{code: -1, signal: 9}
+	if got := withAgentError(killed, "ECONNREFUSED"); got != killed {
+		t.Fatalf("err = %v, want the kill alone", got)
 	}
 }
 
