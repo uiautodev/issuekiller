@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -367,6 +370,123 @@ func TestRunProcessStall(t *testing.T) {
 			t.Fatalf("records = %d, want 10", len(lines))
 		}
 	})
+}
+
+// A CLI that dies with nothing on stderr must not produce "exited 1:" and a
+// blank detail: the comment then says nothing about what went wrong.
+func TestRunProcessExitWithoutStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	_, err := runProcess(context.Background(), "sh", []string{"-c", "exit 3"}, RunnerOptions{Timeout: 30 * time.Second}, nil)
+	if err == nil {
+		t.Fatal("expected an exit error")
+	}
+	if got, want := err.Error(), "coding agent exited 3 (no stderr)"; got != want {
+		t.Fatalf("err = %q, want %q", got, want)
+	}
+}
+
+// A stderr tail still wins when the CLI writes one; only the empty case changes.
+func TestRunProcessExitKeepsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	_, err := runProcess(context.Background(), "sh", []string{"-c", "echo boom >&2; exit 2"}, RunnerOptions{Timeout: 30 * time.Second}, nil)
+	if err == nil {
+		t.Fatal("expected an exit error")
+	}
+	if got, want := err.Error(), "coding agent exited 2: boom"; got != want {
+		t.Fatalf("err = %q, want %q", got, want)
+	}
+}
+
+func TestWithAgentError(t *testing.T) {
+	if err := withAgentError(nil, "boom"); err != nil {
+		t.Fatalf("nil error must stay nil, got %v", err)
+	}
+
+	// opencode reports an unreachable provider as an event, never on stderr.
+	// This is the message of a real failed implement run: without the detail
+	// the comment read "coding agent exited 1:" and nothing else.
+	exitErr := &agentExitError{code: 1}
+	errText := "ECONNREFUSED: Unable to connect.\nIs the computer able to access the url?"
+	err := withAgentError(exitErr, errText)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "ECONNREFUSED") || !strings.Contains(err.Error(), "no stderr") {
+		t.Fatalf("err = %q, want the exit text and the agent detail", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("err = %q, want one line", err)
+	}
+	if !errors.Is(err, exitErr) {
+		t.Fatalf("err = %q, want it to wrap the exit error", err)
+	}
+
+	// No stream error: the exit error is passed through untouched.
+	if got := withAgentError(exitErr, "  \n "); got != exitErr {
+		t.Fatalf("err = %v, want the plain exit error", got)
+	}
+
+	// A CLI that writes the same text to stderr and the event stream must not
+	// repeat it.
+	same := &agentExitError{code: 1, stderr: "rate limited"}
+	if got := withAgentError(same, "rate limited"); got != same {
+		t.Fatalf("err = %v, want no duplication", got)
+	}
+
+	// A timeout or a stall keeps its own message: a provider error the agent
+	// reported before it went silent is not the reason the stage failed.
+	if got := withAgentError(errors.New("coding agent timed out after 1h0m0s"), "ECONNREFUSED"); got.Error() != "coding agent timed out after 1h0m0s" {
+		t.Fatalf("err = %v, want the timeout alone", got)
+	}
+
+	// A huge JSON body in an event is flattened and capped.
+	err = withAgentError(exitErr, strings.Repeat("x", 900))
+	if got := len([]rune(err.Error())); got > 600 {
+		t.Fatalf("error is %d runes, want it capped", got)
+	}
+}
+
+// The end-to-end shape of the failure: opencode emits its error as a JSON event
+// on stdout, exits 1 and leaves stderr empty.
+func TestOpencodeRunnerReportsStreamError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake opencode is a shell script")
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+cat <<'EOF'
+{"type":"step_start","timestamp":1,"sessionID":"ses_test","part":{"type":"step-start"}}
+{"type":"retry","timestamp":2,"sessionID":"ses_test","attempt":2,"error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}
+{"type":"error","timestamp":3,"sessionID":"ses_test","error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}
+EOF
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runner := &opencodeRunner{}
+	result, err := runner.Run(context.Background(), RunnerOptions{
+		Cwd:     t.TempDir(),
+		Prompt:  "do the thing",
+		Timeout: 30 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("expected the run to fail")
+	}
+	for _, want := range []string{"exited 1", "ECONNREFUSED", "Is the computer able to access the url?"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %q, want it to mention %q", err, want)
+		}
+	}
+	if result.SessionID != "ses_test" {
+		t.Fatalf("session = %q, want ses_test: the id from the failed run is kept", result.SessionID)
+	}
 }
 
 func TestNewCodingRunner(t *testing.T) {

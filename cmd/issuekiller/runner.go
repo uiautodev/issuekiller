@@ -347,7 +347,7 @@ func runProcess(ctx context.Context, binary string, args []string, opts RunnerOp
 		return result, fmt.Errorf("coding agent stalled: no output for %s, killed the process tree", opts.StallTimeout)
 	}
 	if waitErr != nil {
-		return result, fmt.Errorf("coding agent exited %d: %s", result.Code, tailString(result.Stderr, 20))
+		return result, &agentExitError{code: result.Code, stderr: tailString(result.Stderr, 20)}
 	}
 	if err := firstPlaybackError(stdoutScanErr, stderrScanErr); err != nil {
 		return result, fmt.Errorf("read coding agent output: %w", err)
@@ -366,6 +366,41 @@ func firstPlaybackError(errs ...error) error {
 		return err
 	}
 	return nil
+}
+
+// agentExitError is the CLI exiting on its own with a non-zero code. Timeouts
+// and stalls are errors of their own: a provider failure the agent reported
+// before it hung must not be glued onto them, it would read as the cause.
+type agentExitError struct {
+	code   int
+	stderr string
+}
+
+func (e *agentExitError) Error() string {
+	if e.stderr == "" {
+		return fmt.Sprintf("coding agent exited %d (no stderr)", e.code)
+	}
+	return fmt.Sprintf("coding agent exited %d: %s", e.code, e.stderr)
+}
+
+// withAgentError adds the failure the CLI reported on its JSON event stream to
+// the runner's exit error. opencode, claude, pi and omp deliver a dead model
+// provider, a rejected key or a 429 as an event on stdout and leave stderr
+// empty, so the raw exit error read "coding agent exited 1:" with nothing after
+// the colon and the issue comment could not tell an outage from a bad prompt.
+func withAgentError(err error, errText string) error {
+	if err == nil {
+		return nil
+	}
+	var exitErr *agentExitError
+	if !errors.As(err, &exitErr) {
+		return err
+	}
+	detail := oneLine(errText, 500)
+	if detail == "" || strings.Contains(err.Error(), detail) {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, detail)
 }
 
 // scanLines calls fn for every newline-delimited record of r. Unlike
@@ -492,7 +527,7 @@ func (r *opencodeRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerRes
 	result.TimedOut = proc.TimedOut
 	result.ErrText = eventErr
 	if runErr != nil {
-		return result, runErr
+		return result, withAgentError(runErr, result.ErrText)
 	}
 	if result.Text == "" && eventErr != "" {
 		return result, fmt.Errorf("opencode failed: %s", eventErr)
@@ -581,7 +616,7 @@ func (r *claudeRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResul
 		result.Text = strings.TrimSpace(proc.Stdout)
 	}
 	if runErr != nil {
-		return result, runErr
+		return result, withAgentError(runErr, result.ErrText)
 	}
 	if result.Text == "" && result.ErrText != "" {
 		return result, fmt.Errorf("claude failed: %s", result.ErrText)
@@ -810,7 +845,7 @@ func (r *piRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, e
 		ErrText:   acc.errText,
 	}
 	if runErr != nil {
-		return result, runErr
+		return result, withAgentError(runErr, result.ErrText)
 	}
 	if err := piStreamError("pi", acc, result); err != nil {
 		return result, err
@@ -855,7 +890,7 @@ func (r *ompRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, 
 		ErrText:   acc.errText,
 	}
 	if runErr != nil {
-		return result, runErr
+		return result, withAgentError(runErr, result.ErrText)
 	}
 	if err := piStreamError("omp", acc, result); err != nil {
 		return result, err

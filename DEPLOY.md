@@ -560,6 +560,7 @@ Interrupted implementations resume from their worktree on the next start.
 | login code expired or `access_denied` | click **Log in with GitHub** again; the code is single-use and short-lived |
 | token refresh fails repeatedly | log in again from the dashboard; the refresh token expired or was revoked |
 | `unsupported codingAgent` / `runnerBinary` error | install that CLI and make sure it is on PATH of the daemon |
+| `coding agent exited N` with a provider message (`ECONNREFUSED`, `401`, `429`, `5xx`) | the CLI's own error from its event stream is appended to the exit error; `ECONNREFUSED` means the model proxy/API was unreachable, not a repo problem. Start it and 👍 the blocked comment to retry |
 | `create webhook: 403/404` | expected on personal repos; polling continues. Do not retry blindly |
 | `-status` says `polling only` | no webhook; still functional, 30 s latency |
 | `fetch base` / `create worktree` errors | git auth or proxy; re-check scope and `proxy` |

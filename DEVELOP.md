@@ -643,6 +643,19 @@ the CLI exited 0 (`piStreamError`), because `omp --resume` can fall back to the
 interactive session picker; text is not required, so a terse agent still
 passes.
 
+A failed CLI run must still say *why*. `runProcess` reports the plain exit as
+`agentExitError`: `coding agent exited N` plus the stderr tail when the CLI wrote
+one, `coding agent exited N (no stderr)` otherwise — never the old trailing
+colon with nothing after it. `withAgentError` then appends the failure the CLI
+put on its JSON event stream: opencode, claude, pi and omp deliver a dead model
+provider, a rejected key or a 429 as an event on stdout and leave stderr empty,
+so the comment read `coding agent exited 1:` and was indistinguishable from a
+bug in the runner. Only `agentExitError` is annotated: a timeout or a stall
+keeps its own message, and an event error from before the CLI went silent would
+read as the cause. The appended text is flattened to one line and capped
+(`oneLine`) before the usual `sanitize` redaction, because it lands in a public
+GitHub comment.
+
 The streaming runners (opencode, pi, omp) also arm a stall watchdog:
 `runProcess` records when the newest stdout or stderr line arrived and cancels
 the run when none arrives for `runnerStallTimeout` (15 minutes), then kills the
@@ -950,7 +963,7 @@ keeps tests quiet. Notable coverage:
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start |
-| `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill |
+| `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill, an exit with no stderr (`exited 1 (no stderr)`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |

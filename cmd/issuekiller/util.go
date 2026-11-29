@@ -412,6 +412,18 @@ func tailString(text string, lines int) string {
 	return strings.Join(parts[len(parts)-lines:], "\n")
 }
 
+// oneLine flattens a message into a single line of at most limit runes so it
+// can go into an error string and a GitHub comment. A JSON body in an agent's
+// error event regularly spans dozens of lines; pasting it raw would push the
+// retry hint out of view and break the comment's fencing.
+func oneLine(text string, limit int) string {
+	line := strings.Join(strings.Fields(text), " ")
+	if runes := []rune(line); len(runes) > limit {
+		return strings.TrimSpace(string(runes[:limit])) + "…"
+	}
+	return line
+}
+
 // shortSHA trims a commit sha to eight characters for log lines.
 func shortSHA(sha string) string {
 	if len(sha) > 8 {
