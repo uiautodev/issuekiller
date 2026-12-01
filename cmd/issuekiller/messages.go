@@ -40,6 +40,14 @@ var scaffoldZH = map[string]string{
 	"implement.pr.checks":     "## 检查",
 	"implement.pr.tests":      "## 功能验证",
 
+	"implement.self_review.title":           "## 自检",
+	"implement.self_review.clean":           "✅ 开 PR 前自检没有发现问题。",
+	"implement.self_review.missing":         "⚠️ 自检没有产出可解析的 `review.json`，本次未额外把关，请审批时重点确认。",
+	"implement.self_review.fixed":           "⚠️ 自检发现了问题，已自动修复一轮并重新跑过检查。",
+	"implement.self_review.remaining":       "⚠️ 自检发现了问题，自动修复一轮后仍有未解决的意见，请审批时确认：",
+	"implement.self_review.recheck_missing": "⚠️ 修复后没有再产出可解析的 `review.json`，修复结果未经复检，请人工确认。",
+	"implement.self_review.security":        "⚠️ 自检给出的安全判断是「%s」，请人工确认。",
+
 	"merge.prompt":        "确认无误回复 `@%s 合并`，或给这条评论加 👍，我会 squash merge 到主干并关闭本 issue。",
 	"merge.ready":         "### 🤖 可以合并了",
 	"merge.ci_fixed":      "### 🤖 CI 已自动修复",
@@ -159,6 +167,14 @@ var scaffoldEN = map[string]string{
 	"implement.pr.commits":    "## Commits",
 	"implement.pr.checks":     "## Checks",
 	"implement.pr.tests":      "## Verification",
+
+	"implement.self_review.title":           "## Self-review",
+	"implement.self_review.clean":           "✅ The pre-PR self-review found nothing to fix.",
+	"implement.self_review.missing":         "⚠️ The self-review produced no readable `review.json`, so this PR got no extra check; please look closer when approving.",
+	"implement.self_review.fixed":           "⚠️ The self-review found problems; one automatic repair round ran and the checks pass again.",
+	"implement.self_review.remaining":       "⚠️ The self-review found problems, and some were still open after one automatic repair round; please confirm them when approving:",
+	"implement.self_review.recheck_missing": "⚠️ The re-check after the repair produced no readable `review.json`, so those fixes were not reviewed; please confirm them yourself.",
+	"implement.self_review.security":        "⚠️ The self-review rated the security risk as “%s”; please confirm.",
 
 	"merge.prompt":        "Reply `@%s merge`, or add 👍 to this comment, and I will squash-merge it into the base branch and close the issue.",
 	"merge.ready":         "### 🤖 Ready to merge",

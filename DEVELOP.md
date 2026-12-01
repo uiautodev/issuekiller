@@ -460,8 +460,21 @@ posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
    screenshots, `abort`).
 2. `runChecksWithFixes` runs `checks.json` with up to `maxFixRounds` repair
    rounds using `fix.md`.
-3. Commit, push, create the PR (`Closes #n` in the body), post the “实现完成”
-   comment, then hand CI to the `ci` queue (`app.EnqueueCI`).
+3. Commit, then — when `autoReview` is on, the default — a read-only self-check
+   runs in its own agent session with `self_review.md` over
+   `git diff origin/<base>...HEAD`, writing `review.json` with the same
+   verdict/summary/security/comments contract as the review stage. A finding or
+   a `request_changes` verdict hands the findings to the implement session
+   through `modify_pr.md`, reruns `runChecksWithFixes`, commits
+   (`fix: address self-review findings for #n`) and reviews once more; there is
+   never a second repair round. A re-check whose local checks fail blocks the
+   issue like any failed check; a missing or unparsable `review.json` only warns
+   in the PR body and never blocks. The manifest is read before this step so a
+   repair round’s own `result.json` cannot replace the implementation summary.
+   The outcome (clean, repaired, remaining findings, not reviewed) is appended
+   to the PR body and the “实现完成” comment.
+4. Push, create the PR (`Closes #n` in the body), post the “实现完成” comment,
+   then hand CI to the `ci` queue (`app.EnqueueCI`).
 
 **Revise** (`doRevise`) — same worktree and agent session, prompt `revise.md`
 with the feedback text, local checks with fixes, commit/push, comment, then the
@@ -1077,7 +1090,8 @@ keeps tests quiet. Notable coverage:
 | `release_test.go` | version tag parsing, bump rules, commit classification, due check (calendar days and configured time), slot wake-up time (vs. the hourly cap), time parsing/defaults, release request body, disabled/not-due/no-commit skips |
 | `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out, the review timeout default and its own key |
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
-| `prompts_test.go` | every embedded prompt loads and keeps its placeholders |
+| `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
+| `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), one repair round only, remaining findings recorded without looping, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, missing file, `autoReview` off) |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start |
 | `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
@@ -1157,6 +1171,7 @@ green unit check does not cover the UI; skipping this step is not allowed.
 | issue routing (`mode`, auto triage, plan vs build) | §5, §8, §14 and DEPLOY.md §4.1 |
 | a command keyword, 👍 handling, lifecycle rules | §6 |
 | the PR review command, `review.md`, review posting | §6, §8 and §17 |
+| the pre-PR self-check, `self_review.md`, its repair round | §8 and §17 |
 | the PR security scan, risk levels, `security` field or `agent:security-risk` | §5, §6, §8, §11, §15 and §17 |
 | the PR modify flow, `modify_pr.md`, push-to-head rules | §6, §8 and §17 |
 | thumbs-up semantics (`ReviewCommentID`) | §6 and §8 |

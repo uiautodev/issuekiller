@@ -296,7 +296,7 @@ block for one repository.
 
 | key | default | meaning |
 | --- | --- | --- |
-| `autoReview` | `true` | review every new pull-request head without a command |
+| `autoReview` | `true` | review every new pull-request head without a command, and self-review each branch this daemon built before its PR opens |
 
 A watched repository reviews pull requests it did not open itself: when a PR
 is opened, reopened, pushed to (synchronize) or marked ready for review, the
@@ -321,6 +321,15 @@ kills the agent after `review.json` was written, that review is still posted
 (with a warning in the log and a note in the body saying the final verification
 was interrupted) instead of a failure comment; a missing or half-written result
 still fails and is retried by a new push or a manual command.
+
+The same switch also gives a PR this daemon opens one last check: after the
+local checks pass and before the branch is pushed, a read-only self-review runs
+in a fresh agent session over the branch diff. Findings it raises are handed to
+the implementation session, fixed once, re-checked and committed; the PR body
+and the “implemented” comment record whether the branch was clean, repaired, or
+still has open findings. A self-review that produces no `review.json` only adds
+a warning — it never blocks the PR. With `autoReview: false` this extra pass is
+skipped, so each issue costs exactly one implementation run.
 
 Each review first runs a deterministic security scan over the PR diff. A clean
 diff continues with the normal review and the project's tests. A diff that
