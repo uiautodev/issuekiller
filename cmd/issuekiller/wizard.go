@@ -302,7 +302,7 @@ func (w *wizardUI) reposMultiLine(current []string) ([]string, error) {
 func (w *wizardUI) proxy(def string) (string, error) {
 	if def == "" {
 		if detected := wizardDetectProxy(); detected != "" {
-			w.printf("\nDetected a working local proxy / 检测到可用代理: %s\n", detected)
+			w.printf("\nDetected a working local proxy / 检测到可用代理: %s\n", redactProxyURL(detected))
 			use, err := w.boolean("Use it? / 使用它？", true)
 			if err != nil {
 				return "", err
@@ -327,7 +327,7 @@ func (w *wizardUI) proxy(def string) (string, error) {
 			w.printf("  %v\n", parseErr)
 			continue
 		}
-		w.printf("  checking %s ... ", proxy.Raw)
+		w.printf("  checking %s ... ", redactProxyURL(proxy.Raw))
 		if checkErr := wizardProxyCheck(proxy); checkErr != nil {
 			w.printf("failed\n  %v\n", checkErr)
 			keep, err := w.boolean("  Keep this proxy anyway", false)
@@ -550,7 +550,7 @@ func (w *wizardUI) printSummary(file string, answers wizardConfig, access []repo
 	if len(approvers) == 0 {
 		approvers = repoOwners(answers.Repos)
 	}
-	proxy := answers.Proxy
+	proxy := redactProxyURL(answers.Proxy)
 	if proxy == "" {
 		proxy = "direct"
 	}

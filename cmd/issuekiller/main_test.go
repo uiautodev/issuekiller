@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// testProxyPassword is a placeholder credential; the tests below assert it
+// never reaches an error message, a log line or the wizard output.
+const testProxyPassword = "s3cr3t-proxy-pw"
+
 func TestParseProxy(t *testing.T) {
 	proxy, err := parseProxy("socks5h://127.0.0.1:10808")
 	if err != nil {
@@ -35,12 +39,100 @@ func TestParseProxy(t *testing.T) {
 	if _, err := parseProxy("ftp://127.0.0.1:21"); err == nil {
 		t.Fatal("expected unsupported protocol error")
 	}
-	if _, err := parseProxy("socks5://noport"); err == nil {
-		t.Fatal("expected missing port error")
+	// parseProxy errors reach daemon.log, the terminal and the dashboard, so
+	// they must name the problem without echoing the password.
+	for _, raw := range []string{
+		"http://user:" + testProxyPassword + "@host",     // missing port
+		"http://user:" + testProxyPassword + "@host:abc", // invalid port
+		"http:user:" + testProxyPassword + "@host:3128",  // missing "//" keeps userinfo in Opaque
+		"http:/user:" + testProxyPassword + "@host:3128", // single slash keeps userinfo in the path
+	} {
+		_, err := parseProxy(raw)
+		if err == nil {
+			t.Fatalf("parseProxy(%q) succeeded, want an error", raw)
+		}
+		if strings.Contains(err.Error(), testProxyPassword) {
+			t.Fatalf("parseProxy(%q) error leaks the password: %v", raw, err)
+		}
+	}
+	// A diagnosable cause must survive the redaction: the invalid port is what
+	// tells the user which part of the URL to fix.
+	if _, err := parseProxy("http://user:" + testProxyPassword + "@host:abc"); err == nil || !strings.Contains(err.Error(), "invalid port") {
+		t.Fatalf("invalid port error lost its cause: %v", err)
 	}
 	empty, err := parseProxy("")
 	if err != nil || empty != nil {
 		t.Fatalf("empty proxy = %+v, %v", empty, err)
+	}
+}
+
+func TestRedactProxyURL(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "http password",
+			raw:  "http://user:" + testProxyPassword + "@host:3128",
+			want: "http://user:***@host:3128",
+		},
+		{
+			name: "socks password",
+			raw:  "socks5h://user:" + testProxyPassword + "@host:1080",
+			want: "socks5h://user:***@host:1080",
+		},
+		{
+			name: "username without password",
+			raw:  "http://user@host:3128",
+			want: "http://user@host:3128",
+		},
+		{
+			name: "no userinfo",
+			raw:  "http://host:3128",
+			want: "http://host:3128",
+		},
+		{
+			name: "empty",
+			raw:  "",
+			want: "",
+		},
+		{
+			name: "at sign in path does not move the mask",
+			raw:  "http://user:" + testProxyPassword + "@host:3128/path@x",
+			want: "http://user:***@host:3128/path@x",
+		},
+		{
+			name: "at sign in query does not move the mask",
+			raw:  "http://user:" + testProxyPassword + "@host:3128?x=@y",
+			want: "http://user:***@host:3128?x=@y",
+		},
+		{
+			name: "opaque userinfo without slashes",
+			raw:  "http:user:" + testProxyPassword + "@host:3128",
+			want: "invalid-proxy (redacted)",
+		},
+		{
+			name: "single slash userinfo",
+			raw:  "http:/user:" + testProxyPassword + "@host:3128",
+			want: "invalid-proxy (redacted)",
+		},
+		{
+			name: "invalid URL with password",
+			raw:  "http://user:" + testProxyPassword + "@[example.invalid",
+			want: "invalid-proxy (redacted)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := redactProxyURL(tt.raw)
+			if got != tt.want {
+				t.Fatalf("redactProxyURL(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+			if strings.Contains(got, testProxyPassword) {
+				t.Fatalf("redacted URL contains the password: %q", got)
+			}
+		})
 	}
 }
 

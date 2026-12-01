@@ -164,6 +164,49 @@ func TestSetupWizardAdvancedAndClaude(t *testing.T) {
 	}
 }
 
+// The "checking" line and the config summary are printed to the terminal and
+// captured in transcripts, so a password-bearing proxy must appear masked;
+// only the written config keeps the real value.
+func TestSetupWizardRedactsProxyPassword(t *testing.T) {
+	stubWizardEnv(t)
+	file := filepath.Join(t.TempDir(), "config.json")
+	raw := "socks5h://user:" + testProxyPassword + "@127.0.0.1:10808"
+	redacted := "socks5h://user:***@127.0.0.1:10808"
+
+	var out strings.Builder
+	input := wizardInput(t,
+		"",       // coding agent default
+		"me/app", // repo
+		"",       // end repos
+		raw,      // proxy
+		"",       // model: default
+		"",       // approvers: repo owner
+		"",       // advanced: no
+		"y",      // write
+	)
+	if err := runSetupWizard(file, input, &out); err != nil {
+		t.Fatalf("runSetupWizard: %v", err)
+	}
+	printed := out.String()
+	if strings.Contains(printed, testProxyPassword) {
+		t.Fatalf("wizard output leaks the proxy password:\n%s", printed)
+	}
+	if !strings.Contains(printed, "checking "+redacted+" ... ") {
+		t.Fatalf("checking line is not redacted:\n%s", printed)
+	}
+	if !strings.Contains(printed, "Proxy:        "+redacted) {
+		t.Fatalf("summary is not redacted:\n%s", printed)
+	}
+
+	cfg, err := loadConfig(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy != raw {
+		t.Fatalf("written proxy = %q, want the real value", cfg.Proxy)
+	}
+}
+
 func TestSetupWizardProxyFailureCanBeRetriedOrForced(t *testing.T) {
 	stubWizardEnv(t)
 	wizardProxyCheck = func(proxy *Proxy) error { return errors.New("connection refused") }

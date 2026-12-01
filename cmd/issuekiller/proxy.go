@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,6 +23,40 @@ type Proxy struct {
 	Pass   string
 }
 
+func redactProxyURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "invalid-proxy (redacted)"
+	}
+	if parsed.User == nil {
+		// url.Parse only fills User for an authority ("//user:pass@host"); a
+		// scheme typo such as "http:user:pass@host:3128" leaves the userinfo
+		// in Opaque (or in the path for "http:/...") and Host empty, so a
+		// remaining "@" can still hide a password. Never echo that.
+		if parsed.Host == "" && strings.Contains(raw, "@") {
+			return "invalid-proxy (redacted)"
+		}
+		return raw
+	}
+	if _, hasPassword := parsed.User.Password(); !hasPassword {
+		return raw
+	}
+	// Let net/url rebuild the URL with the password dropped, then put the mask
+	// at the userinfo terminator it produced: an "@" in the path, query or
+	// fragment must not move the mask the way a last-"@" scan would.
+	parsed.User = url.User(parsed.User.Username())
+	redacted := parsed.String()
+	at := strings.IndexByte(redacted, '@')
+	if at < 0 {
+		return "invalid-proxy (redacted)"
+	}
+	// url.Userinfo escapes "*", so "***" has to be added as text.
+	return redacted[:at] + ":***" + redacted[at:]
+}
+
 func parseProxy(raw string) (*Proxy, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -30,7 +65,13 @@ func parseProxy(raw string) (*Proxy, error) {
 	raw = strings.Replace(raw, ":/x", "://", 1)
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy %q: %w", raw, err)
+		// url.Parse wraps the input in *url.Error, whose Error() echoes the
+		// raw URL (password included); keep only the diagnosable cause.
+		var uerr *url.Error
+		if errors.As(err, &uerr) && uerr.Err != nil {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("%s: %w", redactProxyURL(raw), err)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {
@@ -39,11 +80,11 @@ func parseProxy(raw string) (*Proxy, error) {
 		return nil, fmt.Errorf("unsupported proxy protocol: %s", scheme)
 	}
 	if parsed.Hostname() == "" {
-		return nil, fmt.Errorf("proxy must include a host: %s", raw)
+		return nil, fmt.Errorf("proxy must include a host: %s", redactProxyURL(raw))
 	}
 	port := parsed.Port()
 	if port == "" {
-		return nil, fmt.Errorf("proxy must include a port: %s", raw)
+		return nil, fmt.Errorf("proxy must include a port: %s", redactProxyURL(raw))
 	}
 	password, _ := parsed.User.Password()
 	return &Proxy{

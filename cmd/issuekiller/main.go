@@ -326,7 +326,7 @@ func main() {
 	}
 	defer release()
 
-	log.Info("issuekiller %s starting, config=%s proxy=%s", buildLabel(), cfg.File, firstNonEmpty(cfg.Proxy, "direct"))
+	log.Info("issuekiller %s starting, config=%s proxy=%s", buildLabel(), cfg.File, firstNonEmpty(redactProxyURL(cfg.Proxy), "direct"))
 	log.Debug("runtime: codingAgent=%s model=%s poll=%s webhook=%v planParallel=%d implementParallel=%d maxFixRounds=%d",
 		cfg.CodingAgent, firstNonEmpty(cfg.Model, "(default)"), cfg.PollInterval, cfg.Webhook, cfg.PlanParallel, cfg.ImplementParallel, cfg.MaxFixRounds)
 	log.Debug("paths: config=%s state=%s log=%s", cfg.File, stateFile(), daemonLogPath())
