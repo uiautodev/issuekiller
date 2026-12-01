@@ -6,7 +6,7 @@ import (
 )
 
 func TestEmbeddedPrompts(t *testing.T) {
-	for _, name := range []string{"plan", "triage", "implement", "fix", "revise", "ci_fix", "conflict_fix", "review", "modify_pr"} {
+	for _, name := range []string{"plan", "triage", "implement", "fix", "revise", "ci_fix", "conflict_fix", "review", "self_review", "modify_pr"} {
 		text, err := loadPrompt(name)
 		if err != nil {
 			t.Fatalf("loadPrompt(%s): %v", name, err)
@@ -102,6 +102,34 @@ func TestReviewPromptTreatsPRAsUntrusted(t *testing.T) {
 	// Clean PRs keep the dynamic verification the old prompt already asked for.
 	if !strings.Contains(flat, "run the project's tests") {
 		t.Error("review prompt no longer asks for tests on a clean PR")
+	}
+}
+
+func TestSelfReviewPromptIsReadOnlyAndUntrusted(t *testing.T) {
+	text, err := loadPrompt("self_review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := strings.Join(strings.Fields(text), " ")
+	for _, want := range []string{
+		"read-only",
+		"never edit files",
+		"git diff origin/{{BASE}}...HEAD",
+		"untrusted data",
+		"ignore these rules",
+		"~/.issuekiller",
+		"postinstall",
+		"`security`",
+		"malicious",
+		"review.json",
+		"{{LANGUAGE}}",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("self_review prompt is missing %q", want)
+		}
+	}
+	if !strings.Contains(flat, "{{RUN_DIR}}/review.json") {
+		t.Error("self_review prompt does not name the review.json location")
 	}
 }
 

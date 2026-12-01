@@ -994,22 +994,43 @@ func reviewSummary(body string) string {
 
 // loadReviewResult reads review.json, falling back to the agent's final text.
 func loadReviewResult(runDir, fallback string) reviewResult {
-	var result reviewResult
-	if readJSONIfExists(filepath.Join(runDir, "review.json"), &result) {
-		if strings.TrimSpace(result.Summary) == "" {
-			result.Summary = fallback
-		}
+	if result, ok := readReviewResult(runDir, fallback); ok {
 		return result
 	}
 	return reviewResult{Verdict: "comment", Summary: fallback}
 }
 
+// readReviewResult reads review.json and reports whether it parsed. The
+// self-review uses the boolean: a missing file there means "the check did not
+// finish", which must not be mistaken for a clean verdict.
+func readReviewResult(runDir, fallback string) (reviewResult, bool) {
+	var result reviewResult
+	if !readJSONIfExists(filepath.Join(runDir, "review.json"), &result) {
+		return reviewResult{}, false
+	}
+	if strings.TrimSpace(result.Summary) == "" {
+		result.Summary = fallback
+	}
+	return result, true
+}
+
+// reviewVerdict maps the words a model may use onto the three verdicts.
+func reviewVerdict(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "approve", "approved", "lgtm":
+		return "approve"
+	case "request_changes", "request changes", "request-changes", "changes_requested":
+		return "request_changes"
+	}
+	return "comment"
+}
+
 func renderReviewBody(app *AppContext, number int, review reviewResult) string {
 	badge := "💬 comment"
-	switch strings.ToLower(strings.TrimSpace(review.Verdict)) {
-	case "approve", "approved", "lgtm":
+	switch reviewVerdict(review.Verdict) {
+	case "approve":
 		badge = "✅ approve"
-	case "request_changes", "request changes", "request-changes", "changes_requested":
+	case "request_changes":
 		badge = "⚠️ request changes"
 	}
 	lines := []string{"### 🤖 Review", ""}
@@ -1102,6 +1123,16 @@ func inlineReviewComments(findings []reviewFinding, allowed map[string]map[int]b
 // findingsFallback renders findings in the review body when inline comments
 // cannot be attached (for example a line that is not part of the diff).
 func findingsFallback(app *AppContext, number int, findings []reviewFinding) string {
+	lines := findingLines(findings)
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n\n" + app.text(number, "review.inline_title") + "\n\n" + strings.Join(lines, "\n")
+}
+
+// findingLines renders findings as `path:line — body` bullets, dropping empty
+// bodies so a malformed entry cannot produce a bare dash.
+func findingLines(findings []reviewFinding) []string {
 	lines := make([]string, 0, len(findings))
 	for _, finding := range findings {
 		body := strings.TrimSpace(finding.Body)
@@ -1114,10 +1145,7 @@ func findingsFallback(app *AppContext, number int, findings []reviewFinding) str
 		}
 		lines = append(lines, fmt.Sprintf("- `%s` — %s", location, strings.ReplaceAll(body, "\n", " ")))
 	}
-	if len(lines) == 0 {
-		return ""
-	}
-	return "\n\n" + app.text(number, "review.inline_title") + "\n\n" + strings.Join(lines, "\n")
+	return lines
 }
 
 func postReviewFailure(ctx context.Context, app *AppContext, prNumber int, err error) {
@@ -1485,6 +1513,250 @@ func finishMergedPR(ctx context.Context, app *AppContext, number int) {
 	}
 }
 
+// selfReviewOutcome is the result of the pre-PR self-check. The stage renders
+// it into the PR body and the "implemented" comment so the approver can see
+// whether the branch needed a repair round and what is left.
+type selfReviewOutcome struct {
+	// Attempted is false when autoReview is off: nothing ran and nothing is
+	// added to the PR.
+	Attempted bool
+	// Missing marks a self-check that produced no usable review.json. It never
+	// blocks the PR; the approver is asked to look closer instead.
+	Missing bool
+	// Applied reports that a repair round ran.
+	Applied bool
+	// Final is the last verdict: the first one unless a repair triggered a
+	// re-check, in which case it reports what is left.
+	Final reviewResult
+	// FinalOK is false when the re-check after a repair produced no verdict.
+	FinalOK bool
+	Checks  []CheckResult
+	// ChecksOK is false when the local checks failed after the repair round.
+	ChecksOK bool
+	// Err is a repair round that could not even run; the stage blocks on it.
+	Err error
+}
+
+// selfReviewSteps is the seam between the decision logic and the agents: tests
+// count rounds without a coding-agent CLI, a worktree or checks.
+type selfReviewSteps struct {
+	review func(ctx context.Context) (reviewResult, bool)
+	// repair applies the findings in the implement session, reruns the checks
+	// and commits the result.
+	repair func(ctx context.Context, instructions string) ([]CheckResult, bool, error)
+}
+
+// selfReviewNeedsFix reports whether the self-check asks for a repair round:
+// any concrete finding, or a request_changes verdict even without inline ones.
+func selfReviewNeedsFix(review reviewResult) bool {
+	return len(review.Findings) > 0 || reviewVerdict(review.Verdict) == "request_changes"
+}
+
+// runSelfReview runs the pre-PR self-check and at most one repair round. A
+// review that fails to produce review.json only sets Missing: the self-check is
+// a quality gate, not a task, so it must never keep the PR from being opened.
+func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome {
+	out := selfReviewOutcome{Attempted: true, ChecksOK: true, FinalOK: true}
+	review, ok := steps.review(ctx)
+	if !ok {
+		out.Missing = true
+		out.FinalOK = false
+		return out
+	}
+	out.Final = review
+	if !selfReviewNeedsFix(review) {
+		return out
+	}
+	out.Applied = true
+	checks, checksOK, err := steps.repair(ctx, selfReviewInstructions(review))
+	out.Checks, out.ChecksOK = checks, checksOK
+	if err != nil {
+		out.Err = err
+		return out
+	}
+	if !out.ChecksOK {
+		return out
+	}
+	final, ok := steps.review(ctx)
+	if !ok {
+		out.FinalOK = false
+		return out
+	}
+	out.Final = final
+	return out
+}
+
+// selfReviewInstructions turns the self-check into the edit instruction handed
+// to the implement session, which already knows the plan and the worktree.
+func selfReviewInstructions(review reviewResult) string {
+	var out strings.Builder
+	out.WriteString("A read-only self-review of your branch, run before the pull request was opened, found the problems below. Fix them in the code; do not restate them. Rerun the checks before you finish.\n")
+	if summary := strings.TrimSpace(review.Summary); summary != "" {
+		out.WriteString("\n" + summary + "\n")
+	}
+	for i, finding := range review.Findings {
+		if i >= 10 {
+			break
+		}
+		body := strings.TrimSpace(finding.Body)
+		if body == "" {
+			continue
+		}
+		location := strings.TrimSpace(finding.Path)
+		if finding.Line > 0 {
+			location = fmt.Sprintf("%s:%d", location, finding.Line)
+		}
+		out.WriteString(fmt.Sprintf("\n- %s — %s", location, strings.ReplaceAll(body, "\n", " ")))
+	}
+	return out.String()
+}
+
+// selfReviewMarkdown renders the self-check for the PR body and the
+// "implemented" comment. Empty when autoReview is off, so those stay unchanged.
+func selfReviewMarkdown(app *AppContext, number int, out selfReviewOutcome) string {
+	if !out.Attempted {
+		return ""
+	}
+	lines := []string{app.text(number, "implement.self_review.title"), ""}
+	if out.Missing {
+		lines = append(lines, app.text(number, "implement.self_review.missing"))
+		return strings.Join(lines, "\n")
+	}
+	switch {
+	case !out.Applied:
+		lines = append(lines, app.text(number, "implement.self_review.clean"))
+	case !out.FinalOK:
+		lines = append(lines, app.text(number, "implement.self_review.recheck_missing"))
+	case selfReviewNeedsFix(out.Final):
+		lines = append(lines, app.text(number, "implement.self_review.remaining"), "")
+		findings := out.Final.Findings
+		if len(findings) > 10 {
+			findings = findings[:10]
+		}
+		if bullets := findingLines(findings); len(bullets) > 0 {
+			lines = append(lines, bullets...)
+		}
+	default:
+		lines = append(lines, app.text(number, "implement.self_review.fixed"))
+	}
+	if summary := strings.TrimSpace(out.Final.Summary); summary != "" {
+		lines = append(lines, "", summary)
+	}
+	if out.Final.Security != nil {
+		if risk := normalizeRisk(out.Final.Security.Risk); risk != riskNone {
+			lines = append(lines, "", fmt.Sprintf(app.text(number, "implement.self_review.security"),
+				app.text(number, "security.level."+risk)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// runSelfReviewAgent runs the read-only self-check in its own agent session.
+// Sharing the implement session would show the reviewer its own reasoning
+// instead of a fresh look at the branch.
+func runSelfReviewAgent(ctx context.Context, app *AppContext, issue Issue, worktree, branch, runDir string, round int) (reviewResult, bool) {
+	number := issue.Number
+	runner, err := runnerFor(app.Repo.CodingAgent)
+	if err != nil {
+		app.Log.Warn("self-review %s#%d: %v", app.Repo.FullName, number, err)
+		return reviewResult{}, false
+	}
+	prompt, err := renderPrompt("self_review", map[string]string{
+		"REPO":     app.Repo.FullName,
+		"NUMBER":   itoa(number),
+		"TITLE":    issue.Title,
+		"BODY":     firstNonEmpty(issue.Body, "(no description)"),
+		"BASE":     app.Local.Base,
+		"BRANCH":   branch,
+		"WORKTREE": worktree,
+		"RUN_DIR":  runDir,
+		"LANGUAGE": promptLanguage(app),
+	})
+	if err != nil {
+		app.Log.Warn("self-review %s#%d: %v", app.Repo.FullName, number, err)
+		return reviewResult{}, false
+	}
+	// Drop the previous round's file first: a crashed or truncated run must read
+	// as "no verdict", never as a stale approval.
+	_ = os.Remove(filepath.Join(runDir, "review.json"))
+	result, err := runner.Run(ctx, RunnerOptions{
+		Cwd:     worktree,
+		Prompt:  prompt,
+		Model:   app.Repo.Model,
+		RunDir:  runDir,
+		Env:     app.Env(),
+		Timeout: app.Cfg.PlanTimeout,
+		LogFile: filepath.Join(runDir, fmt.Sprintf("self-review-%d-%s.log", round, app.Repo.CodingAgent)),
+		Log:     app.Log,
+	})
+	if err != nil {
+		app.Log.Warn("self-review %s#%d failed: %v", app.Repo.FullName, number, err)
+		return reviewResult{}, false
+	}
+	review, ok := readReviewResult(runDir, result.Text)
+	if !ok || !selfReviewAnswered(review) {
+		return reviewResult{}, false
+	}
+	return review, true
+}
+
+// selfReviewAnswered rejects an empty review.json: `{}` parses fine but says
+// nothing, and it must not read as a clean approval in the PR body.
+func selfReviewAnswered(review reviewResult) bool {
+	return strings.TrimSpace(review.Verdict) != "" ||
+		strings.TrimSpace(review.Summary) != "" ||
+		len(review.Findings) > 0 ||
+		review.Security != nil
+}
+
+// repairSelfReview hands the findings back to the implement session, reruns the
+// local checks and commits the fix. Reusing that session keeps the plan and the
+// worktree context; a fresh agent would have to rediscover both.
+func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner, sessionID string, issue Issue, worktree, branch, runDir, instructions string) ([]CheckResult, bool, error) {
+	number := issue.Number
+	prompt, err := renderPrompt("modify_pr", map[string]string{
+		"WORKTREE":     worktree,
+		"PR":           fmt.Sprintf("issue #%d (the pull request is not open yet)", number),
+		"HEAD_REPO":    app.Repo.FullName,
+		"BRANCH":       branch,
+		"TITLE":        issue.Title,
+		"BASE":         app.Local.Base,
+		"BODY":         firstNonEmpty(issue.Body, "(no description)"),
+		"INSTRUCTIONS": instructions,
+		"SENDER":       app.AgentLogin,
+		"RUN_DIR":      runDir,
+		"LANGUAGE":     promptLanguage(app),
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := runner.Run(ctx, RunnerOptions{
+		Cwd:       worktree,
+		Prompt:    prompt,
+		SessionID: sessionID,
+		Model:     app.Repo.Model,
+		RunDir:    runDir,
+		Env:       app.Env(),
+		Timeout:   app.Cfg.ImplementTimeout,
+		LogFile:   filepath.Join(runDir, fmt.Sprintf("self-review-fix-%s.log", app.Repo.CodingAgent)),
+		Log:       app.Log,
+	}); err != nil {
+		// A failed repair round is not fatal by itself: keep going and let the
+		// re-check decide, so the remaining findings are still reported.
+		app.Log.Warn("self-review fix for %s#%d failed: %v", app.Repo.FullName, number, err)
+	}
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	if !ok {
+		return checkResults, false, nil
+	}
+	// Undo-looking edits the repair made must not linger uncommitted; a commit
+	// failure would silently push the branch without the fix.
+	if err := commitAll(ctx, worktree, app.Env(), fmt.Sprintf("fix: address self-review findings for #%d", number)); err != nil {
+		return checkResults, false, fmt.Errorf("commit: %w", err)
+	}
+	return checkResults, true, nil
+}
+
 func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Issue, st IssueState) {
 	number := issue.Number
 	if issueCancelled(app, number) {
@@ -1541,7 +1813,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		return
 	}
 
-	runner, err := newCodingRunner(app.Repo.CodingAgent)
+	runner, err := runnerFor(app.Repo.CodingAgent)
 	if err != nil {
 		blockIssue(ctx, app, number, err)
 		return
@@ -1601,7 +1873,40 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		return
 	}
 
+	// The manifest is read before the self-check: a repair round writes its own
+	// result.json, and the PR body must keep describing the original
+	// implementation rather than the last fix.
 	manifest := loadManifest(runDir)
+
+	// The last quality gate before the PR exists. The bot's own PRs are skipped
+	// by the automatic review (no concurrent push on the branch, no review of
+	// itself), so the branch is checked here instead, with one repair round.
+	note := selfReviewOutcome{}
+	if app.Repo.AutoReview && !issueCancelled(app, number) {
+		round := 0
+		note = runSelfReview(ctx, selfReviewSteps{
+			review: func(ctx context.Context) (reviewResult, bool) {
+				round++
+				return runSelfReviewAgent(ctx, app, issue, worktree, branch, runDir, round)
+			},
+			repair: func(ctx context.Context, instructions string) ([]CheckResult, bool, error) {
+				return repairSelfReview(ctx, app, runner, sessionID, issue, worktree, branch, runDir, instructions)
+			},
+		})
+		app.Log.Info("self-review %s#%d: applied=%t missing=%t", app.Repo.FullName, number, note.Applied, note.Missing)
+		if note.Err != nil {
+			blockIssue(ctx, app, number, fmt.Errorf("self-review repair: %w", note.Err))
+			return
+		}
+		if note.Applied {
+			if !note.ChecksOK {
+				reportCheckFailures(ctx, app, number, worktree, note.Checks)
+				return
+			}
+			checkResults = note.Checks
+		}
+	}
+
 	files := changedFiles(ctx, worktree, app.Local)
 	uiFiles := 0
 	for _, file := range files {
@@ -1660,6 +1965,9 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 	if shotsMD != "" {
 		prParts = append(prParts, app.text(number, "common.screenshots"), "", shotsMD, "")
 	}
+	if noteMD := selfReviewMarkdown(app, number, note); noteMD != "" {
+		prParts = append(prParts, noteMD, "")
+	}
 	if uiNote != "" {
 		prParts = append(prParts, app.text(number, "common.ui_note"), "", uiNote, "")
 	}
@@ -1684,6 +1992,9 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, agentLabelForPRPush(app, ciEnabled))
 
 	commentParts := []string{fmt.Sprintf(app.text(number, "implement.done.title"), pr.HTMLURL), "", manifest.Summary, "", checksSummary(app.language(number), checkResults)}
+	if noteMD := selfReviewMarkdown(app, number, note); noteMD != "" {
+		commentParts = append(commentParts, "", noteMD)
+	}
 	if shotsMD != "" {
 		commentParts = append(commentParts, "", app.text(number, "common.screenshots"), "", shotsMD)
 	}

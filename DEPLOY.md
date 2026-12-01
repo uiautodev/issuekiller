@@ -295,7 +295,7 @@ block for one repository.
 
 | key | default | meaning |
 | --- | --- | --- |
-| `autoReview` | `true` | review every new pull-request head without a command |
+| `autoReview` | `true` | review every new pull-request head without a command, and self-review each branch this daemon built before its PR opens |
 
 A watched repository reviews pull requests it did not open itself: when a PR
 is opened, reopened, pushed to (synchronize) or marked ready for review, the
@@ -311,6 +311,15 @@ token and agent quota on busy repositories. The very first poll of a newly
 watched repository (no stored poll timestamp yet) counts every open PR as
 updated and reviews each current head once; afterwards only PRs that changed
 since the previous poll are picked up.
+
+The same switch also gives a PR this daemon opens one last check: after the
+local checks pass and before the branch is pushed, a read-only self-review runs
+in a fresh agent session over the branch diff. Findings it raises are handed to
+the implementation session, fixed once, re-checked and committed; the PR body
+and the “implemented” comment record whether the branch was clean, repaired, or
+still has open findings. A self-review that produces no `review.json` only adds
+a warning — it never blocks the PR. With `autoReview: false` this extra pass is
+skipped, so each issue costs exactly one implementation run.
 
 Each review first runs a deterministic security scan over the PR diff. A clean
 diff continues with the normal review and the project's tests. A diff that
