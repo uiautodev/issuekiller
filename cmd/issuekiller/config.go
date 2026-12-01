@@ -75,9 +75,9 @@ type RepoConfig struct {
 	Language     string
 	Mode         string
 	Release      ReleaseConfig
-	// AutoReview reviews pull requests the daemon did not open. It is on by
-	// default; repos that only want the manual `@bot review` command set
-	// autoReview: false.
+	// AutoReview reviews pull requests the daemon did not open, and runs the
+	// pre-PR self-review of its own branches. It is on by default; repos that
+	// only want the manual `@bot review` command set autoReview: false.
 	AutoReview bool
 }
 

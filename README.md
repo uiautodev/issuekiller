@@ -71,7 +71,9 @@ posts the plan, `mode: build` always skips it. See the
   prove its work (`checks.json`), the daemon runs them and hands failures back;
   a red or stuck PR check goes back to the agent too, and only an exhausted
   budget parks the issue as `blocked`. A task parked by failed checks resumes by
-  itself once the PR's checks turn green.
+  itself once the PR's checks turn green. Before a PR opens, a read-only
+  self-review of the branch runs in a fresh agent session; findings it raises
+  are fixed once, and the PR body says what was fixed or left over.
   A restart also resumes merges interrupted after they enter the `merging` phase
   (once per PR per daemon run), including merges started with 👍.
 - **Driven by one comment.** Approve, change a PR, resolve conflicts, merge or
