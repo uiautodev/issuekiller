@@ -114,10 +114,10 @@ model, proxy, update mirror, board port), the updates tab shows the daemon's
 version, pid, identity, transport and config path, and per-project values stay
 out of the panel: each project has its own settings dialog. A separate
 **Projects** page (the 看板/项目 switch in the header, `/projects`) lists every
-watched repository instantly and checks the bot account's role in the
-background, adds or removes a project, and flags the repositories where the bot
-lacks Write (no PRs) or Admin (no webhook), with a direct link to the
-repository's collaborator settings. A project name opens the repository on
+watched repository instantly, shows whether its scheduled releases are enabled,
+and checks the bot account's role in the background, adds or removes a project,
+and flags the repositories where the bot lacks Write (no PRs) or Admin (no
+webhook), with a direct link to the repository's collaborator settings. A project name opens the repository on
 GitHub, and its **Settings** button opens a dialog that edits only that
 project: coding agent, model, language and its release schedule, each with a
 "follow global" choice that keeps the override out of the config file. Add and

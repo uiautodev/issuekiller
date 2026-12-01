@@ -172,7 +172,7 @@ dependencies.
 | `webauth.go` | dashboard login endpoints: Device Flow start/poll and pasted-token fallback |
 | `openurl.go` | opens an external http(s) link in the platform browser (`open`/`xdg-open`/`rundll32`) |
 | `webconfig.go` | settings API: `/api/config`, `/api/detect`, `/api/restart`, `/api/update` |
-| `webprojects.go` | projects API: `/api/projects` lists the watched repos from the config alone (no GitHub calls), `/api/projects/access` fills in the bot account's role (`admin`/`write`/`triage`/`read`/`none`) and webhook capability, POST adds or removes one repo, keeping the config's array/keyed shape and validating it through `loadConfig` |
+| `webprojects.go` | projects API: `/api/projects` lists the watched repos from the config alone (no GitHub calls), including whether `release.enabled` is on, `/api/projects/access` fills in the bot account's role (`admin`/`write`/`triage`/`read`/`none`) and webhook capability, POST adds or removes one repo, keeping the config's array/keyed shape and validating it through `loadConfig` |
 | `messages.go` | scaffolding text (headings, hints, footers) in Chinese/English, `app.text`, language detection |
 | `util.go` | paths (state-dir adoption, `envValue` for renamed variables), logger, atomic writes, `tailString`, small helpers |
 | `prompts/*.md` | stage prompts (embedded via `prompts/embed.go`) |
@@ -906,7 +906,11 @@ add or remove a repository and to see whether the bot account can actually work
 in it. The page renders twice: `GET /api/projects` answers from the config and
 state alone, and `GET /api/projects/access` then asks GitHub for the token's
 role per repo (`admin`/`write`/`triage`/`read`/`none`) plus whether it may
-manage hooks, so the list is usable while the badges say “checking…”. The two
+manage hooks, so the list is usable while the badges say “checking…”. Each row
+also shows the project's scheduled release as enabled or disabled
+(`releaseEnabled`, taken from `release.enabled` in the config), so the list
+tells which projects publish on their own without opening each settings dialog.
+The two
 requests exist because the role check costs two GitHub calls per repo: nine
 projects behind a proxy made the combined request take eight seconds. The
 access check runs four repos at a time and keeps the config order. The page
@@ -1049,7 +1053,7 @@ keeps tests quiet. Notable coverage:
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
 | `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation and its fallback to the configured repo list, `/api/update` payload, snapshot without a router |
-| `webprojects_test.go` | `/api/projects` role payload and access URL, add verifies GitHub first and leaves the file untouched on failure, remove keeps the other repos and their overrides, all three `repos` shapes, origin check |
+| `webprojects_test.go` | `/api/projects` role payload, access URL and per-project `releaseEnabled`, add verifies GitHub first and leaves the file untouched on failure, remove keeps the other repos and their overrides, all three `repos` shapes, origin check |
 | `router_prlock_test.go` | one work job per PR at a time across the issue and PR keys, CI jobs skip the PR lock, key parsing |
 | `selfupdate_test.go` | version ordering, asset selection, mirror/digest parsing, archive extraction, checksum mismatch keeps the binary, `followMaster` keeps polling after a failed first read and retries the head read after a token rotation |
 | `wizard_test.go` | `-init` setup wizard flows |

@@ -20,16 +20,20 @@ import (
 // page renders immediately; the role check is a second, slower request
 // (GET /api/projects/access) that fills the badges in place.
 type webProject struct {
-	Name      string   `json:"name"`
-	Base      string   `json:"base"`
-	Agent     string   `json:"agent"`
-	Model     string   `json:"model"`
-	Mode      string   `json:"mode"`
-	Approvers []string `json:"approvers"`
-	HookID    int64    `json:"hookId"`
-	Smee      string   `json:"smee"`
-	LastPoll  string   `json:"lastPoll"`
-	AccessURL string   `json:"accessUrl"`
+	Name string `json:"name"`
+	Base string `json:"base"`
+	// ReleaseEnabled mirrors release.enabled so the list can show at a glance
+	// which projects publish on their own; it comes from the config, so the
+	// page still answers without asking GitHub.
+	ReleaseEnabled bool     `json:"releaseEnabled"`
+	Agent          string   `json:"agent"`
+	Model          string   `json:"model"`
+	Mode           string   `json:"mode"`
+	Approvers      []string `json:"approvers"`
+	HookID         int64    `json:"hookId"`
+	Smee           string   `json:"smee"`
+	LastPoll       string   `json:"lastPoll"`
+	AccessURL      string   `json:"accessUrl"`
 }
 
 type projectsPayload struct {
@@ -120,16 +124,17 @@ func (w *webServer) projectsPayload() projectsPayload {
 			}
 		}
 		payload.Repos = append(payload.Repos, webProject{
-			Name:      repo.FullName,
-			Base:      base,
-			Agent:     repo.CodingAgent,
-			Model:     repo.Model,
-			Mode:      repo.Mode,
-			Approvers: repo.Approvers,
-			HookID:    meta.HookID,
-			Smee:      meta.SmeeChannel,
-			LastPoll:  meta.LastPollAt,
-			AccessURL: "https://github.com/" + repo.FullName + "/settings/access",
+			Name:           repo.FullName,
+			Base:           base,
+			ReleaseEnabled: repo.Release.Enabled,
+			Agent:          repo.CodingAgent,
+			Model:          repo.Model,
+			Mode:           repo.Mode,
+			Approvers:      repo.Approvers,
+			HookID:         meta.HookID,
+			Smee:           meta.SmeeChannel,
+			LastPoll:       meta.LastPollAt,
+			AccessURL:      "https://github.com/" + repo.FullName + "/settings/access",
 		})
 	}
 	return payload
