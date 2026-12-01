@@ -578,6 +578,33 @@ func TestLoadConfigParallelKeys(t *testing.T) {
 	}
 }
 
+// The review has its own budget: sharing planTimeoutMin cut complete reviews off
+// at the last step, because a review builds and tests base and head.
+func TestLoadConfigReviewTimeout(t *testing.T) {
+	cases := []struct {
+		body string
+		want time.Duration
+	}{
+		{`{"repos":["me/app"]}`, defaultReviewTimeout},
+		{`{"repos":["me/app"],"planTimeoutMin":5}`, defaultReviewTimeout},
+		{`{"repos":["me/app"],"reviewTimeoutMin":45}`, 45 * time.Minute},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+		if cfg.ReviewTimeout != c.want {
+			t.Fatalf("%s: reviewTimeout = %s, want %s", c.body, cfg.ReviewTimeout, c.want)
+		}
+	}
+}
+
 func TestLoadConfigRelease(t *testing.T) {
 	body := `{"repos":{"me/app":{"release":{"enabled":true,"intervalDays":3}},"me/plain":{}}}`
 	dir := t.TempDir()

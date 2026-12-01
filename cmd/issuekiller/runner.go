@@ -35,7 +35,36 @@ const (
 	// codex do not stream: they write their result once at exit, so a long
 	// generation looks exactly like a hang and they stay exempt.
 	runnerStallTimeout = 15 * time.Minute
+
+	// runnerStallMargin keeps a clamped stall deadline far enough below the
+	// stage timeout that the watchdog wins the race. It polls every quarter of
+	// its budget, so the margin must cover at least one poll when the timeout
+	// is too short for the full minute (tests).
+	runnerStallMargin = time.Minute
 )
+
+// errRunnerStalled is the watchdog kill, as opposed to the stage timeout or a
+// clean exit. A caller that wants to keep an artifact the agent wrote before
+// the kill has to recognise both kinds.
+var errRunnerStalled = errors.New("coding agent stalled")
+
+// effectiveStallTimeout leaves a stall budget alone while it can still fire
+// before the stage timeout. Only a budget at or above the timeout is clamped:
+// halving every small budget cut plan and triage silence short, and the review
+// needs room for one long build or test call.
+func effectiveStallTimeout(timeout, stall time.Duration) time.Duration {
+	if timeout <= 0 || stall < timeout {
+		return stall
+	}
+	margin := runnerStallMargin
+	if half := timeout / 2; half < margin {
+		margin = half
+	}
+	if margin >= timeout {
+		return 0
+	}
+	return timeout - margin
+}
 
 // CodingAgentInfo describes a supported coding-agent CLI.
 type CodingAgentInfo struct {
@@ -193,6 +222,7 @@ func (w *stallWatchdog) watch(cancel context.CancelFunc, done <-chan struct{}) {
 // runner can parse its event stream, and both streams are appended to LogFile.
 func runProcess(ctx context.Context, binary string, args []string, opts RunnerOptions, onStdout func(string)) (processResult, error) {
 	started := time.Now()
+	opts.StallTimeout = effectiveStallTimeout(opts.Timeout, opts.StallTimeout)
 	if opts.Log != nil {
 		opts.Log.Debug("runner start: %s cwd=%s timeout=%s stall=%s", binary, opts.Cwd, opts.Timeout, opts.StallTimeout)
 	}
@@ -351,7 +381,7 @@ func runProcess(ctx context.Context, binary string, args []string, opts RunnerOp
 		return result, fmt.Errorf("coding agent timed out after %s", opts.Timeout)
 	}
 	if stalled {
-		return result, fmt.Errorf("coding agent stalled: no output for %s, killed the process tree", opts.StallTimeout)
+		return result, fmt.Errorf("%w: no output for %s, killed the process tree", errRunnerStalled, opts.StallTimeout)
 	}
 	if waitErr != nil {
 		// The 20-line tail is kept for its content, then flattened and capped:
@@ -548,7 +578,9 @@ func (r *opencodeRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerRes
 	if opts.Log != nil {
 		opts.Log.Debug("opencode run: session=%s model=%s cwd=%s", firstNonEmpty(opts.SessionID, "(new)"), firstNonEmpty(opts.Model, "(default)"), opts.Cwd)
 	}
-	opts.StallTimeout = runnerStallTimeout // opencode streams events; silence means a stuck tool call
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = runnerStallTimeout // opencode streams events; silence means a stuck tool call
+	}
 
 	proc, runErr := runProcess(ctx, binary, opencodeArgs(opts), opts, func(line string) {
 		var event opencodeEvent
@@ -641,6 +673,9 @@ func (r *claudeRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResul
 	if opts.Log != nil {
 		opts.Log.Debug("claude run: session=%s model=%s cwd=%s runDir=%s", firstNonEmpty(opts.SessionID, sessionID), firstNonEmpty(opts.Model, "(default)"), opts.Cwd, opts.RunDir)
 	}
+	// claude writes one JSON record at exit, so silence is a long generation,
+	// not a hang: a caller-supplied stall budget (the review) must not arm it.
+	opts.StallTimeout = 0
 	proc, runErr := runProcess(ctx, binary, claudeArgs(opts, sessionID), opts, nil)
 
 	result := RunnerResult{
@@ -710,6 +745,9 @@ func (r *codexRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult
 	if opts.Log != nil {
 		opts.Log.Debug("codex run: model=%s cwd=%s runDir=%s", firstNonEmpty(opts.Model, "(default)"), opts.Cwd, opts.RunDir)
 	}
+	// codex writes its result once at exit, so silence is a long generation,
+	// not a hang: a caller-supplied stall budget (the review) must not arm it.
+	opts.StallTimeout = 0
 	proc, runErr := runProcess(ctx, binary, codexArgs(opts, lastFile), opts, nil)
 
 	result := RunnerResult{
@@ -879,7 +917,9 @@ func (r *piRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, e
 	if opts.Log != nil {
 		opts.Log.Debug("pi run: session=%s model=%s cwd=%s", sessionID, firstNonEmpty(opts.Model, "(default)"), opts.Cwd)
 	}
-	opts.StallTimeout = runnerStallTimeout // pi streams JSON events; silence means a stuck tool call
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = runnerStallTimeout // pi streams JSON events; silence means a stuck tool call
+	}
 	acc := &piJSONAccumulator{sessionID: sessionID}
 	proc, runErr := runProcess(ctx, binary, piArgs(opts, sessionID), opts, acc.feed)
 	result := RunnerResult{
@@ -924,7 +964,9 @@ func (r *ompRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, 
 	if opts.Log != nil {
 		opts.Log.Debug("omp run: session=%s model=%s cwd=%s", firstNonEmpty(opts.SessionID, "(new)"), firstNonEmpty(opts.Model, "(default)"), opts.Cwd)
 	}
-	opts.StallTimeout = runnerStallTimeout // omp streams JSON events; silence means a stuck tool call
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = runnerStallTimeout // omp streams JSON events; silence means a stuck tool call
+	}
 	acc := &piJSONAccumulator{sessionID: opts.SessionID}
 	proc, runErr := runProcess(ctx, binary, ompArgs(opts), opts, acc.feed)
 	result := RunnerResult{

@@ -39,6 +39,11 @@ const (
 	modeAuto  = "auto"
 )
 
+// defaultReviewTimeout is the review budget when reviewTimeoutMin is absent. A
+// review builds and tests both the base and the head revision, so it needs more
+// than the plan budget: 15 minutes cut off complete reviews at the last step.
+const defaultReviewTimeout = 30 * time.Minute
+
 var issueModes = []string{modePlan, modeBuild, modeAuto}
 
 func isSupportedIssueMode(mode string) bool {
@@ -114,6 +119,7 @@ type Config struct {
 	WebPort               int
 	DeprecatedMaxParallel bool
 	PlanTimeout           time.Duration
+	ReviewTimeout         time.Duration
 	ImplementTimeout      time.Duration
 	CodingAgent           string
 	Model                 string
@@ -174,6 +180,7 @@ type rawConfig struct {
 	// MaxParallel is the old name for implementParallel.
 	MaxParallel         int `json:"maxParallel"`
 	PlanTimeoutMin      int `json:"planTimeoutMin"`
+	ReviewTimeoutMin    int `json:"reviewTimeoutMin"`
 	ImplementTimeoutMin int `json:"implementTimeoutMin"`
 	// Agent is the old opencode sub-agent field. It is kept only so the daemon
 	// can warn about it once; the value is otherwise ignored.
@@ -385,6 +392,7 @@ func loadConfig(file string) (*Config, error) {
 		FollowMaster:      raw.FollowMaster,
 		WebPort:           raw.WebPort,
 		PlanTimeout:       time.Duration(raw.PlanTimeoutMin) * time.Minute,
+		ReviewTimeout:     time.Duration(raw.ReviewTimeoutMin) * time.Minute,
 		ImplementTimeout:  time.Duration(raw.ImplementTimeoutMin) * time.Minute,
 		CodingAgent:       agentID,
 		Model:             strings.TrimSpace(raw.Model),
@@ -417,6 +425,12 @@ func loadConfig(file string) (*Config, error) {
 	}
 	if cfg.PlanTimeout == 0 {
 		cfg.PlanTimeout = 15 * time.Minute
+	}
+	// A review compiles and runs the project twice (base and head) before it
+	// answers, so the plan budget regularly cut it off at the last step. Keep
+	// it separate instead of sharing planTimeoutMin.
+	if cfg.ReviewTimeout == 0 {
+		cfg.ReviewTimeout = defaultReviewTimeout
 	}
 	if cfg.ImplementTimeout == 0 {
 		cfg.ImplementTimeout = 60 * time.Minute

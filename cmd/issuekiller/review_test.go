@@ -46,6 +46,78 @@ func TestLoadReviewResult(t *testing.T) {
 	}
 }
 
+// A review that finished writing review.json just before a kill must still be
+// posted: the run spent minutes on builds and tests, and discarding a complete
+// result for a one-line failure comment wastes all of it.
+func TestReviewResultFromKill(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"verdict":"request_changes","summary":"blocks on shutdown"}`
+	if err := os.WriteFile(filepath.Join(dir, "review.json"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	review, ok := reviewResultFromKill(dir, RunnerResult{TimedOut: true}, fmt.Errorf("coding agent timed out after 30m"))
+	if !ok || review.Verdict != "request_changes" {
+		t.Fatalf("timed-out review not adopted: %+v ok=%v", review, ok)
+	}
+	// The stall watchdog cancels the context too, so its kill has TimedOut
+	// false; a finished review is just as worth keeping.
+	review, ok = reviewResultFromKill(dir, RunnerResult{}, fmt.Errorf("%w: no output for 15m", errRunnerStalled))
+	if !ok || review.Verdict != "request_changes" {
+		t.Fatalf("stalled review not adopted: %+v ok=%v", review, ok)
+	}
+
+	if _, ok := reviewResultFromKill(dir, RunnerResult{}, nil); ok {
+		t.Fatal("a clean exit is handled by loadReviewResult, not by the kill path")
+	}
+	if _, ok := reviewResultFromKill(dir, RunnerResult{}, fmt.Errorf("coding agent exited 1")); ok {
+		t.Fatal("an ordinary exit error must not adopt a review")
+	}
+	if _, ok := reviewResultFromKill(t.TempDir(), RunnerResult{TimedOut: true}, fmt.Errorf("coding agent timed out after 30m")); ok {
+		t.Fatal("a missing review.json must not be adopted")
+	}
+
+	// A half-written file (or one without a summary) is not a review.
+	empty := t.TempDir()
+	if err := os.WriteFile(filepath.Join(empty, "review.json"), []byte(`{"comments":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reviewResultFromKill(empty, RunnerResult{TimedOut: true}, fmt.Errorf("coding agent timed out after 30m")); ok {
+		t.Fatal("a review without a summary must not be adopted")
+	}
+	broken := t.TempDir()
+	if err := os.WriteFile(filepath.Join(broken, "review.json"), []byte(`{"verdict":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reviewResultFromKill(broken, RunnerResult{}, fmt.Errorf("%w: no output for 15m", errRunnerStalled)); ok {
+		t.Fatal("a truncated review.json must not be adopted")
+	}
+}
+
+// The run directory is reused across passes, so a review.json from an earlier
+// run must be gone before the agent starts.
+func TestClearReviewResult(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "review.json")
+	if err := os.WriteFile(path, []byte(`{"summary":"stale"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clearReviewResult(dir)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stale review.json still present: %v", err)
+	}
+	clearReviewResult(dir) // a missing file is not an error
+}
+
+// An adopted review must not look fully verified: the agent was killed before
+// its final check.
+func TestReviewWithInterruptedNote(t *testing.T) {
+	app := &AppContext{Repo: RepoConfig{Language: "en"}}
+	got := reviewWithInterruptedNote(app, 5, reviewResult{Summary: "looks fine"})
+	if !strings.HasPrefix(got.Summary, "looks fine\n\n") || !strings.Contains(got.Summary, app.text(5, "review.interrupted_note")) {
+		t.Fatalf("summary = %q", got.Summary)
+	}
+}
+
 func TestDiffRightLines(t *testing.T) {
 	files := []PRFile{{
 		Filename: "adbutils/_adb.py",

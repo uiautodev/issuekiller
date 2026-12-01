@@ -121,6 +121,7 @@ func (w *webServer) configDefaults() map[string]any {
 		"planParallel":        cfg.PlanParallel,
 		"implementParallel":   cfg.ImplementParallel,
 		"planTimeoutMin":      int(cfg.PlanTimeout / time.Minute),
+		"reviewTimeoutMin":    int(cfg.ReviewTimeout / time.Minute),
 		"implementTimeoutMin": int(cfg.ImplementTimeout / time.Minute),
 		"webPort":             cfg.WebPort,
 		"selfUpdate":          cfg.SelfUpdate,
