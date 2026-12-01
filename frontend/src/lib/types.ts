@@ -168,6 +168,7 @@ export type ProjectPermission = 'admin' | 'write' | 'triage' | 'read' | 'none' |
 export interface ProjectInfo {
 	name: string;
 	base: string;
+	releaseEnabled: boolean;
 	agent: string;
 	model: string;
 	mode: string;

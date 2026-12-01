@@ -218,6 +218,34 @@ func TestWebProjectsListDoesNotCheckGitHub(t *testing.T) {
 	}
 }
 
+// The list must show which projects publish scheduled releases, next to the
+// rest of the per-repo config, without adding a GitHub call.
+func TestWebProjectsListReportsReleaseEnabled(t *testing.T) {
+	web, _ := newProjectsTestWeb(t, `{"repos":[{"repo":"a/b","release":{"enabled":true}},{"repo":"c/d"}]}`)
+	web.repoAccess = func(_ *Proxy, _ []string) ([]repoAccessInfo, error) {
+		t.Fatal("GET /api/projects must not call GitHub")
+		return nil, nil
+	}
+	recorder := httptest.NewRecorder()
+	web.handleProjects(recorder, httptest.NewRequest(http.MethodGet, "/api/projects", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	var payload projectsPayload
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Repos) != 2 {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if !payload.Repos[0].ReleaseEnabled {
+		t.Fatalf("a/b release = %+v, want enabled", payload.Repos[0])
+	}
+	if payload.Repos[1].ReleaseEnabled {
+		t.Fatalf("c/d release = %+v, want disabled", payload.Repos[1])
+	}
+}
+
 func TestWebProjectsAccessReportsMissingPush(t *testing.T) {
 	web, _ := newProjectsTestWeb(t, `{"repos":["a/b"],"codingAgent":"opencode"}`)
 	web.repoAccess = func(_ *Proxy, repos []string) ([]repoAccessInfo, error) {

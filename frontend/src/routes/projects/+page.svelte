@@ -5,6 +5,7 @@
 	import LoaderCircle from '@lucide/svelte/icons/loader-circle';
 	import Plus from '@lucide/svelte/icons/plus';
 	import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+	import Rocket from '@lucide/svelte/icons/rocket';
 	import Settings2 from '@lucide/svelte/icons/settings-2';
 	import ShieldAlert from '@lucide/svelte/icons/shield-alert';
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
@@ -443,7 +444,7 @@
 						</div>
 
 						<dl
-							class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-muted-foreground sm:grid-cols-4"
+							class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-muted-foreground sm:grid-cols-3 lg:grid-cols-5"
 						>
 							<div>
 								<dt class="text-2xs tracking-[0.1em] uppercase">{t('projects.col.base')}</dt>
@@ -465,6 +466,26 @@
 											>{t('projects.webhook.hint', { id: repo.hookId })}</span
 										>
 									{/if}
+								</dd>
+							</div>
+							<div>
+								<dt class="text-2xs tracking-[0.1em] uppercase">
+									{t('projects.col.release')}
+								</dt>
+								<dd
+									class={cn(
+										'flex items-center gap-1.5',
+										repo.releaseEnabled ? 'text-phase-work' : 'text-foreground'
+									)}
+									data-testid="project-release"
+									data-enabled={repo.releaseEnabled}
+								>
+									<Rocket class="size-3.5 flex-none" aria-hidden="true" />
+									<span>
+										{repo.releaseEnabled
+											? t('projects.release.on')
+											: t('projects.release.off')}
+									</span>
 								</dd>
 							</div>
 							<div>
