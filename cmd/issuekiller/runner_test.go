@@ -351,6 +351,22 @@ func TestRunProcessStall(t *testing.T) {
 			t.Fatalf("stall took %s: the drain must not wait for a killed grandchild", elapsed)
 		}
 	})
+	t.Run("a stall budget as large as the timeout is halved", func(t *testing.T) {
+		// 15m stall == 15m timeout is how the plan and review stages used to
+		// run, so a silent CLI was always reported as a timeout. The clamp
+		// keeps the watchdog able to fire first.
+		started := time.Now()
+		_, err := runProcess(context.Background(), "sh", []string{"-c", "sleep 30 & wait"}, RunnerOptions{
+			Timeout:      600 * time.Millisecond,
+			StallTimeout: time.Hour,
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "no output for") {
+			t.Fatalf("err = %v, want a stall error", err)
+		}
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
+			t.Fatalf("stall took %s: the clamp must apply to the watchdog", elapsed)
+		}
+	})
 	t.Run("steady output is not a stall", func(t *testing.T) {
 		script := "for i in 1 2 3 4 5 6 7 8 9 10; do echo tick; sleep 0.1; done"
 		var lines []string

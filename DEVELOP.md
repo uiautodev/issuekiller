@@ -479,7 +479,16 @@ requester carried in `Trigger.Sender`), the scan is not run and the agent's
 `security` block is dropped, so an approver's workflow edit still gets a real
 review. The trust decision never applies to untrusted authors.
 A clean diff runs the agent with `review.md` and reads `review.json`
-(`verdict`, `summary`, `security`, `comments[]`). The agent's `security`
+(`verdict`, `summary`, `security`, `comments[]`). It runs on `reviewTimeoutMin`
+(30) rather than the plan budget: a review compiles and tests both the base and
+the head revision, and with 15 minutes a complete review was regularly killed a
+few seconds before the CLI exited. When the agent is killed by the timeout but
+`review.json` already holds a summary, that result is posted and logged as a
+WARN (`reviewResultFromTimeout`): the file is the whole point of the run, so a
+complete review beats a failed-review comment, while a truncated or summary-less
+file still fails the stage. The run directory is per PR rather than per run, so
+`doReviewPR` removes `review.json` before the agent starts: an earlier pass's
+file must never be adopted by a run that wrote nothing. The agent's `security`
 verdict and the deterministic scan are merged by taking the stricter level,
 then a GitHub review (`POST /pulls/{n}/reviews`) is posted with up to 10 inline
 comments. Findings that point at a file or line outside the diff cannot be
@@ -727,11 +736,14 @@ could exceed GitHub's 65536-character limit and block the issue with no comment.
 
 The streaming runners (opencode, pi, omp) also arm a stall watchdog:
 `runProcess` records when the newest stdout or stderr line arrived and cancels
-the run when none arrives for `runnerStallTimeout` (15 minutes), then kills the
-process group before draining. That is the fix for an agent stuck in a tool
+the run when none arrives for `runnerStallTimeout` (15 minutes, or half the
+stage timeout when that is smaller), then kills the process group before
+draining. That is the fix for an agent stuck in a tool
 call (a Playwright click that never resolves): the total stage timeout alone
 would leave the issue at `agent:working` for the whole `implementTimeoutMin`
-(60 minutes). A stalled run fails with `coding agent stalled: no output for
+(60 minutes), and a plan or review budget of 15 minutes used to equal the stall
+budget, so the two cancels raced and a wedged CLI was always reported as a
+timeout. A stalled run fails with `coding agent stalled: no output for
 15m0s`, which goes through `blockIssue` — phase `blocked`, label
 `agent:awaiting-approval` and the usual error comment whose hint is `continue` —
 so the owner sees the hang and can resume. The threshold is a constant, not a
@@ -743,7 +755,7 @@ stay exempt: for them a long generation looks exactly like a hang.
 Parsed in `config.go`, documented in DEPLOY.md §4.1. Defaults that matter to
 the code: `pollIntervalSec` 30, `webhook` true, `maxFixRounds` 3 (local checks
 **and** CI repair rounds), `planParallel` 5, `implementParallel` 1,
-`planTimeoutMin` 15, `implementTimeoutMin` 60, `webPort` 0 (off), `selfUpdate`
+`planTimeoutMin` 15, `reviewTimeoutMin` 30, `implementTimeoutMin` 60, `webPort` 0 (off), `selfUpdate`
 false, `updateProxy` empty (direct downloads only; a wrong or unreachable
 mirror is ignored), `worktreeRoot` = state dir, `language` `auto` (the coding
 agent writes in the issue's or PR's language; a language tag forces one and is
@@ -1041,7 +1053,7 @@ keeps tests quiet. Notable coverage:
 | `git_test.go` | push to a differently named remote ref, git environment follows token rotation, git-first 401 rotates and retries once (including the initial clone), non-auth failures do not, worktree branch sync fast-forwards or reports divergence |
 | `conflict_test.go` | conflict detection, merge-API error classification, `conflictedFiles` on a real repo |
 | `cirepair_test.go` | worktree-ahead detection used to publish a stranded repair commit, including fetch and merge-base failures instead of “not ahead” |
-| `review_test.go` | review command parsing, `review.json` loading, inline filtering, fallback body, review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
+| `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout kill, inline filtering, fallback body, review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
 | `security_test.go` | the deterministic diff scan (credential/state reads, `curl \| sh`, install hooks, workflow permissions, prompt files, deleted `AGENTS.md`), no false positive on a routine refactor or documentation/prose, model/scan severity merge, the static review, the banner in the review body, and the refusal of a flagged PR in `enqueueReviewFix`, `mergeReviewedPR` and `doMergePR` |
 | `modifypr_test.go` | which PR heads can be pushed (same repo, fork with allow-edits-by-maintainers) |
 | `comment_edit_test.go` | edited comments are reprocessed, plain repeats stay deduped |
@@ -1054,11 +1066,11 @@ keeps tests quiet. Notable coverage:
 | `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label |
 | `gh_test.go` | label transitions and GitHub helpers |
 | `release_test.go` | version tag parsing, bump rules, commit classification, due check (calendar days and configured time), slot wake-up time (vs. the hourly cap), time parsing/defaults, release request body, disabled/not-due/no-commit skips |
-| `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out |
+| `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out, the review timeout default and its own key |
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start |
-| `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill, an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
+| `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill (a stall budget larger than half the timeout is clamped so it can still fire first), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |

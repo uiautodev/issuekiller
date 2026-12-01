@@ -193,6 +193,13 @@ func (w *stallWatchdog) watch(cancel context.CancelFunc, done <-chan struct{}) {
 // runner can parse its event stream, and both streams are appended to LogFile.
 func runProcess(ctx context.Context, binary string, args []string, opts RunnerOptions, onStdout func(string)) (processResult, error) {
 	started := time.Now()
+	// A stall budget that matches the stage timeout can never fire: the two
+	// cancels race and the timeout wins, so the run is reported as a timeout
+	// instead of a wedged CLI. Halving it keeps the watchdog meaningful on the
+	// short stages (plan, review) that use the same budget.
+	if opts.Timeout > 0 && opts.StallTimeout > opts.Timeout/2 {
+		opts.StallTimeout = opts.Timeout / 2
+	}
 	if opts.Log != nil {
 		opts.Log.Debug("runner start: %s cwd=%s timeout=%s stall=%s", binary, opts.Cwd, opts.Timeout, opts.StallTimeout)
 	}

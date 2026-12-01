@@ -799,21 +799,39 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 			postReviewFailure(ctx, app, number, err)
 			return
 		}
+		reviewTimeout := app.Cfg.ReviewTimeout
+		if reviewTimeout <= 0 {
+			reviewTimeout = defaultReviewTimeout
+		}
+		// The run directory belongs to the PR, not to this run, so a
+		// review.json from an earlier pass must not be adopted when this one
+		// writes nothing (or dies before it writes).
+		_ = os.Remove(filepath.Join(runDir, "review.json"))
 		result, err := runner.Run(ctx, RunnerOptions{
 			Cwd:     worktree,
 			Prompt:  prompt,
 			Model:   app.Repo.Model,
 			RunDir:  runDir,
 			Env:     app.Env(),
-			Timeout: app.Cfg.PlanTimeout,
+			Timeout: reviewTimeout,
 			LogFile: filepath.Join(runDir, fmt.Sprintf("review-%s.log", app.Repo.CodingAgent)),
 			Log:     app.Log,
 		})
 		if err != nil {
-			postReviewFailure(ctx, app, number, fmt.Errorf("review agent: %w", err))
-			return
+			// The timeout kill can land a second after the agent wrote its
+			// result, which is exactly what a review looks like: the last step
+			// of the budget is a test run, not a paragraph of prose. A complete
+			// review.json is worth more than the failure comment, so adopt it.
+			if adopted, ok := reviewResultFromTimeout(runDir, result); ok {
+				app.Log.Warn("review %s#%d: %v, but the agent finished review.json; posting that review", app.Repo.FullName, number, err)
+				review = adopted
+			} else {
+				postReviewFailure(ctx, app, number, fmt.Errorf("review agent: %w", err))
+				return
+			}
+		} else {
+			review = loadReviewResult(runDir, result.Text)
 		}
-		review = loadReviewResult(runDir, result.Text)
 		if trusted {
 			review.Security = nil
 		} else {
@@ -994,14 +1012,38 @@ func reviewSummary(body string) string {
 
 // loadReviewResult reads review.json, falling back to the agent's final text.
 func loadReviewResult(runDir, fallback string) reviewResult {
-	var result reviewResult
-	if readJSONIfExists(filepath.Join(runDir, "review.json"), &result) {
-		if strings.TrimSpace(result.Summary) == "" {
-			result.Summary = fallback
-		}
-		return result
+	result, ok := readReviewResult(runDir)
+	if !ok {
+		return reviewResult{Verdict: "comment", Summary: fallback}
 	}
-	return reviewResult{Verdict: "comment", Summary: fallback}
+	if strings.TrimSpace(result.Summary) == "" {
+		result.Summary = fallback
+	}
+	return result
+}
+
+// reviewResultFromTimeout recovers the review an agent finished writing just
+// before the timeout killed the CLI. Only a timed-out run qualifies, and only a
+// result with a summary counts: a half-written file is not a review.
+func reviewResultFromTimeout(runDir string, result RunnerResult) (reviewResult, bool) {
+	if !result.TimedOut {
+		return reviewResult{}, false
+	}
+	review, ok := readReviewResult(runDir)
+	if !ok || strings.TrimSpace(review.Summary) == "" {
+		return reviewResult{}, false
+	}
+	return review, true
+}
+
+// readReviewResult reads review.json from the run directory. The bool reports
+// whether the file exists and decodes, not whether it is complete.
+func readReviewResult(runDir string) (reviewResult, bool) {
+	var result reviewResult
+	if !readJSONIfExists(filepath.Join(runDir, "review.json"), &result) {
+		return reviewResult{}, false
+	}
+	return result, true
 }
 
 func renderReviewBody(app *AppContext, number int, review reviewResult) string {

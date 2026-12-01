@@ -251,7 +251,8 @@ Optional: `pollIntervalSec` (30), `webhook` (true), `maxFixRounds` (3),
 `planParallel` (5) and `implementParallel` (1), both **per repository**,
 `selfUpdate` (false), `followMaster` (false), `updateProxy` (empty = direct only), `webPort` (0 = off;
 `8787` serves the dashboard on 127.0.0.1), `planTimeoutMin` (15),
-`implementTimeoutMin` (60), `worktreeRoot` (state dir), `language` (`auto`),
+`reviewTimeoutMin` (30), `implementTimeoutMin` (60), `worktreeRoot` (state dir),
+`language` (`auto`),
 `mode` (`auto`), `autoReview` per repository (**true**).
 
 `updateProxy` is a download mirror prefix for release assets, not an HTTP
@@ -311,6 +312,13 @@ token and agent quota on busy repositories. The very first poll of a newly
 watched repository (no stored poll timestamp yet) counts every open PR as
 updated and reviews each current head once; afterwards only PRs that changed
 since the previous poll are picked up.
+
+A review has its own budget, `reviewTimeoutMin` (30 minutes): the agent usually
+builds and tests both the base and the head revision, which does not fit in the
+plan budget. If the timeout kills the agent after `review.json` was written, that
+review is still posted (with a warning in the log) instead of a failure comment;
+a missing or half-written result still fails and is retried by a new push or a
+manual command.
 
 Each review first runs a deterministic security scan over the PR diff. A clean
 diff continues with the normal review and the project's tests. A diff that

@@ -46,6 +46,44 @@ func TestLoadReviewResult(t *testing.T) {
 	}
 }
 
+// A review that finished writing review.json just before the timeout kill must
+// still be posted: the run spent minutes on builds and tests, and discarding a
+// complete result for a one-line failure comment wastes all of it.
+func TestReviewResultFromTimeout(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"verdict":"request_changes","summary":"blocks on shutdown"}`
+	if err := os.WriteFile(filepath.Join(dir, "review.json"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	review, ok := reviewResultFromTimeout(dir, RunnerResult{TimedOut: true})
+	if !ok || review.Verdict != "request_changes" {
+		t.Fatalf("timed-out review not adopted: %+v ok=%v", review, ok)
+	}
+
+	if _, ok := reviewResultFromTimeout(dir, RunnerResult{TimedOut: false}); ok {
+		t.Fatal("a clean exit is handled by loadReviewResult, not by the timeout path")
+	}
+	if _, ok := reviewResultFromTimeout(t.TempDir(), RunnerResult{TimedOut: true}); ok {
+		t.Fatal("a missing review.json must not be adopted")
+	}
+
+	// A half-written file (or one without a summary) is not a review.
+	empty := t.TempDir()
+	if err := os.WriteFile(filepath.Join(empty, "review.json"), []byte(`{"comments":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reviewResultFromTimeout(empty, RunnerResult{TimedOut: true}); ok {
+		t.Fatal("a review without a summary must not be adopted")
+	}
+	broken := t.TempDir()
+	if err := os.WriteFile(filepath.Join(broken, "review.json"), []byte(`{"verdict":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reviewResultFromTimeout(broken, RunnerResult{TimedOut: true}); ok {
+		t.Fatal("a truncated review.json must not be adopted")
+	}
+}
+
 func TestDiffRightLines(t *testing.T) {
 	files := []PRFile{{
 		Filename: "adbutils/_adb.py",
