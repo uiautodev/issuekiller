@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -806,7 +807,7 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		// The run directory belongs to the PR, not to this run, so a
 		// review.json from an earlier pass must not be adopted when this one
 		// writes nothing (or dies before it writes).
-		_ = os.Remove(filepath.Join(runDir, "review.json"))
+		clearReviewResult(runDir)
 		result, err := runner.Run(ctx, RunnerOptions{
 			Cwd:     worktree,
 			Prompt:  prompt,
@@ -814,17 +815,21 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 			RunDir:  runDir,
 			Env:     app.Env(),
 			Timeout: reviewTimeout,
-			LogFile: filepath.Join(runDir, fmt.Sprintf("review-%s.log", app.Repo.CodingAgent)),
-			Log:     app.Log,
+			// The review's last step is a build or test that can stay silent
+			// longer than the default stall budget; scale it with the review
+			// timeout instead. Non-streaming runners ignore it.
+			StallTimeout: reviewTimeout,
+			LogFile:      filepath.Join(runDir, fmt.Sprintf("review-%s.log", app.Repo.CodingAgent)),
+			Log:          app.Log,
 		})
 		if err != nil {
-			// The timeout kill can land a second after the agent wrote its
-			// result, which is exactly what a review looks like: the last step
-			// of the budget is a test run, not a paragraph of prose. A complete
+			// The kill can land a second after the agent wrote its result,
+			// which is exactly what a review looks like: the last step of the
+			// budget is a test run, not a paragraph of prose. A complete
 			// review.json is worth more than the failure comment, so adopt it.
-			if adopted, ok := reviewResultFromTimeout(runDir, result); ok {
+			if adopted, ok := reviewResultFromKill(runDir, result, err); ok {
 				app.Log.Warn("review %s#%d: %v, but the agent finished review.json; posting that review", app.Repo.FullName, number, err)
-				review = adopted
+				review = reviewWithInterruptedNote(app, number, adopted)
 			} else {
 				postReviewFailure(ctx, app, number, fmt.Errorf("review agent: %w", err))
 				return
@@ -1022,11 +1027,18 @@ func loadReviewResult(runDir, fallback string) reviewResult {
 	return result
 }
 
-// reviewResultFromTimeout recovers the review an agent finished writing just
-// before the timeout killed the CLI. Only a timed-out run qualifies, and only a
-// result with a summary counts: a half-written file is not a review.
-func reviewResultFromTimeout(runDir string, result RunnerResult) (reviewResult, bool) {
-	if !result.TimedOut {
+// clearReviewResult removes the previous pass's review.json before a new run:
+// the run directory belongs to the PR, not the run, so a stale file must not be
+// adopted when this run writes nothing or dies before it writes.
+func clearReviewResult(runDir string) {
+	_ = os.Remove(filepath.Join(runDir, "review.json"))
+}
+
+// reviewResultFromKill recovers the review an agent finished writing just before
+// a kill stopped the CLI. Both the stage timeout and the stall watchdog qualify,
+// and only a result with a summary counts: a half-written file is not a review.
+func reviewResultFromKill(runDir string, result RunnerResult, err error) (reviewResult, bool) {
+	if !result.TimedOut && !errors.Is(err, errRunnerStalled) {
 		return reviewResult{}, false
 	}
 	review, ok := readReviewResult(runDir)
@@ -1034,6 +1046,14 @@ func reviewResultFromTimeout(runDir string, result RunnerResult) (reviewResult, 
 		return reviewResult{}, false
 	}
 	return review, true
+}
+
+// reviewWithInterruptedNote marks an adopted result: the agent was killed
+// before it could finish its final verification, so the posted body must not
+// read like a fully checked review.
+func reviewWithInterruptedNote(app *AppContext, number int, review reviewResult) reviewResult {
+	review.Summary = strings.TrimSpace(review.Summary) + "\n\n" + app.text(number, "review.interrupted_note")
+	return review
 }
 
 // readReviewResult reads review.json from the run directory. The bool reports

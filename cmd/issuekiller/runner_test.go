@@ -320,9 +320,14 @@ func TestRunProcessTimeoutKillsTheTree(t *testing.T) {
 		t.Skip("uses sh")
 	}
 	started := time.Now()
-	_, err := runProcess(context.Background(), "sh", []string{"-c", "sleep 30 & wait"}, RunnerOptions{Timeout: 300 * time.Millisecond}, nil)
+	proc, err := runProcess(context.Background(), "sh", []string{"-c", "sleep 30 & wait"}, RunnerOptions{Timeout: 300 * time.Millisecond}, nil)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("err = %v, want a timeout", err)
+	}
+	// Every runner copies this into RunnerResult.TimedOut, which is what lets
+	// the review keep a finished review.json after the kill.
+	if !proc.TimedOut {
+		t.Fatal("processResult.TimedOut = false after a timeout kill")
 	}
 	if elapsed := time.Since(started); elapsed > 3*time.Second {
 		t.Fatalf("timeout took %s: the drain must not wait for a killed grandchild", elapsed)
@@ -351,10 +356,10 @@ func TestRunProcessStall(t *testing.T) {
 			t.Fatalf("stall took %s: the drain must not wait for a killed grandchild", elapsed)
 		}
 	})
-	t.Run("a stall budget as large as the timeout is halved", func(t *testing.T) {
+	t.Run("a stall budget at or above the timeout is clamped", func(t *testing.T) {
 		// 15m stall == 15m timeout is how the plan and review stages used to
 		// run, so a silent CLI was always reported as a timeout. The clamp
-		// keeps the watchdog able to fire first.
+		// keeps the watchdog able to fire first without halving the budget.
 		started := time.Now()
 		_, err := runProcess(context.Background(), "sh", []string{"-c", "sleep 30 & wait"}, RunnerOptions{
 			Timeout:      600 * time.Millisecond,
@@ -386,6 +391,28 @@ func TestRunProcessStall(t *testing.T) {
 			t.Fatalf("records = %d, want 10", len(lines))
 		}
 	})
+}
+
+// The clamp only has to resolve a tie between the two deadlines. A budget that
+// already fires first is kept, so a plan's long silent build is not cut in half.
+func TestEffectiveStallTimeout(t *testing.T) {
+	cases := []struct {
+		name                 string
+		timeout, stall, want time.Duration
+	}{
+		{"plan default keeps almost the whole budget", 15 * time.Minute, 15 * time.Minute, 14 * time.Minute},
+		{"short plan budget is not halved", 5 * time.Minute, 15 * time.Minute, 4 * time.Minute},
+		{"implement stalls early", 60 * time.Minute, 15 * time.Minute, 15 * time.Minute},
+		{"review scales with its own timeout", 30 * time.Minute, 30 * time.Minute, 29 * time.Minute},
+		{"review below the timeout is left alone", 30 * time.Minute, 20 * time.Minute, 20 * time.Minute},
+		{"scaled down for a test timeout", 600 * time.Millisecond, time.Hour, 300 * time.Millisecond},
+		{"no stage timeout", 0, time.Hour, time.Hour},
+	}
+	for _, c := range cases {
+		if got := effectiveStallTimeout(c.timeout, c.stall); got != c.want {
+			t.Fatalf("%s: effectiveStallTimeout(%s, %s) = %s, want %s", c.name, c.timeout, c.stall, got, c.want)
+		}
+	}
 }
 
 // A CLI that dies with nothing on stderr must not produce "exited 1:" and a

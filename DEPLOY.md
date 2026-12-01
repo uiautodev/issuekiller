@@ -315,10 +315,12 @@ since the previous poll are picked up.
 
 A review has its own budget, `reviewTimeoutMin` (30 minutes): the agent usually
 builds and tests both the base and the head revision, which does not fit in the
-plan budget. If the timeout kills the agent after `review.json` was written, that
-review is still posted (with a warning in the log) instead of a failure comment;
-a missing or half-written result still fails and is retried by a new push or a
-manual command.
+plan budget. Its stall watchdog also scales with this budget, so one long build
+or test call is not cut off at 15 minutes. If the timeout or the stall watchdog
+kills the agent after `review.json` was written, that review is still posted
+(with a warning in the log and a note in the body saying the final verification
+was interrupted) instead of a failure comment; a missing or half-written result
+still fails and is retried by a new push or a manual command.
 
 Each review first runs a deterministic security scan over the PR diff. A clean
 diff continues with the normal review and the project's tests. A diff that
