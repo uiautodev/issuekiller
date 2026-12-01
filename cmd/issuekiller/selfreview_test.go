@@ -423,10 +423,13 @@ func TestDoImplementSelfReview(t *testing.T) {
 					FullName: "o/r", Name: "r", Owner: "o", CodingAgent: "opencode",
 					Language: "zh", AutoReview: tc.autoReview,
 				},
-				Local:      local,
-				GH:         gh,
-				Store:      store,
-				Log:        NewSilentLogger(),
+				Local: local,
+				GH:    gh,
+				Store: store,
+				Log:   NewSilentLogger(),
+				// The daemon sets the committer from the authenticated user; a CI
+				// runner has no global git identity, so the test must set one too.
+				Identity:   User{Login: "bot", ID: 1},
 				AgentLogin: "bot",
 			}
 			runner := &stageRunner{reviewJSON: tc.reviewJSON}
