@@ -314,7 +314,7 @@ func dispatchPullRequest(ctx context.Context, app *AppContext, router *Router, p
 		return
 	}
 	if payload.Action == "review_requested" {
-		router.enqueueRequestedReview(ctx, app, pr)
+		router.enqueueRequestedReview(ctx, app, pr, payload.Sender.Login)
 		return
 	}
 	router.enqueueAutoReview(ctx, app, pr)

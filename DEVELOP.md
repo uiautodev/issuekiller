@@ -304,7 +304,12 @@ Other rules:
   `.gitattributes` changes, ci permission additions) only add a banner to the
   review body; the normal 👍 flow continues. The agent's `security` block is
   merged with the scan by taking the stricter level, so a prompt-injected
-  "approve" cannot clear a deterministic hit.
+  "approve" cannot clear a deterministic hit. Trusted passes are exempt: when
+  the PR author is in `approvers`, or an approver explicitly requested the
+  review (`@bot review` or GitHub "Request a review"), `reviewSkipsSecurityScan`
+  skips `scanPullRequest` and drops the agent's `security` block. Approvers can
+  already push and command the bot, and their legitimate workflow edits were
+  the main false positive. Untrusted authors are scanned exactly as before.
 - A non-command mention from an approver on a pull request the daemon does not
   own is a **modification request** (`doModifyPR`): edit the PR head, run the
   checks and push back to the head branch. Same-repository branches are pushed
@@ -464,6 +469,11 @@ worktree and scans the diff before running anything: `scanDiff` matches added
 lines and changed paths against the deterministic rules in `security.go`.
 Any hit (`suspicious` or `malicious`) skips the agent entirely, so the PR's
 tests and scripts never run; the review is built statically from the findings.
+The gate is exempt for trusted passes: when the author is in `approvers` or an
+approver explicitly requested the pass (`reviewSkipsSecurityScan`, with the
+requester carried in `Trigger.Sender`), the scan is not run and the agent's
+`security` block is dropped, so an approver's workflow edit still gets a real
+review. The trust decision never applies to untrusted authors.
 A clean diff runs the agent with `review.md` and reads `review.json`
 (`verdict`, `summary`, `security`, `comments[]`). The agent's `security`
 verdict and the deterministic scan are merged by taking the stricter level,

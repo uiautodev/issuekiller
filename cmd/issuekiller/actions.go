@@ -762,8 +762,17 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 	// Scan before anything from the PR can execute. A hit skips the agent (and
 	// therefore the project's tests) entirely; a clean diff keeps the normal
 	// review with its tests, so ordinary PRs are still verified dynamically.
-	scan := scanPullRequest(ctx, app, worktree, number)
+	// An approver's own PR, or a pass an approver explicitly requested, is
+	// trusted: the gate and the agent's security verdict are skipped so a
+	// legitimate workflow change still gets a real review.
+	trusted := reviewSkipsSecurityScan(app, pr, trigger.Sender)
+	scan := securityScan{Risk: riskNone}
 	var review reviewResult
+	if trusted {
+		app.Log.Info("review %s#%d: approver-authored or approver-requested; skipping security gate", app.Repo.FullName, number)
+	} else {
+		scan = scanPullRequest(ctx, app, worktree, number)
+	}
 	if normalizeRisk(scan.Risk) != riskNone {
 		app.Log.Warn("review %s#%d: security scan flagged %s; skipping agent execution", app.Repo.FullName, number, scan.Risk)
 		review = staticSecurityReview(app, number, scan)
@@ -805,8 +814,12 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 			return
 		}
 		review = loadReviewResult(runDir, result.Text)
-		merged := mergeSecurity(review.Security, scan)
-		review.Security = &merged
+		if trusted {
+			review.Security = nil
+		} else {
+			merged := mergeSecurity(review.Security, scan)
+			review.Security = &merged
+		}
 	}
 	security := review.Security
 	if security == nil {

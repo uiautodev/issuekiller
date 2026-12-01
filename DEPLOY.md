@@ -320,7 +320,10 @@ agent's own assessment in `review.json`) skips the agent and its tests; a
 fixes and merges until a maintainer removes the label and re-reviews. The
 dashboard shows it as a **Security risk** row. Expect occasional false
 positives (for example a legitimate CI permission change): they only cost a
-manual confirmation, never an automatic merge.
+manual confirmation, never an automatic merge. A PR authored by an approver, or
+a review an approver explicitly requested, skips the scan and the agent's
+security verdict entirely, so trusted changes such as a workflow edit still get
+a normal review.
 
 The running daemon watches the config file with the OS notification API
 (inotify / kqueue via fsnotify, debounced, with a 30 s safety poll). A valid save

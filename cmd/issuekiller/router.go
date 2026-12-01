@@ -721,18 +721,18 @@ func (r *Router) enqueueReviewFix(ctx context.Context, app *AppContext, fullName
 // a new push changes the SHA and reviews again, and a manual `@bot review`
 // always goes through.
 func (r *Router) enqueueAutoReview(ctx context.Context, app *AppContext, pr PullRequest) {
-	r.enqueueReview(ctx, app, pr, false)
+	r.enqueueReview(ctx, app, pr, false, "")
 }
 
 // enqueueRequestedReview serves a maintainer's explicit "Request a review" on
 // GitHub. It bypasses the autoReview opt-out and the reviewed-head dedup: the
 // head may be unchanged since the last pass, and the requester asked for
 // another one anyway.
-func (r *Router) enqueueRequestedReview(ctx context.Context, app *AppContext, pr PullRequest) {
-	r.enqueueReview(ctx, app, pr, true)
+func (r *Router) enqueueRequestedReview(ctx context.Context, app *AppContext, pr PullRequest, requester string) {
+	r.enqueueReview(ctx, app, pr, true, requester)
 }
 
-func (r *Router) enqueueReview(ctx context.Context, app *AppContext, pr PullRequest, explicit bool) {
+func (r *Router) enqueueReview(ctx context.Context, app *AppContext, pr PullRequest, explicit bool, requester string) {
 	if r.store == nil {
 		return
 	}
@@ -786,10 +786,16 @@ func (r *Router) enqueueReview(ctx context.Context, app *AppContext, pr PullRequ
 			r.store.SetReviewPhase(app.Repo.FullName, pr.Number, "")
 			return
 		}
+		// Sender decides whether the review is trusted: a GitHub "Request a
+		// review" carries the approver, an automatic pass carries the author.
+		sender := pr.User.Login
+		if requester != "" {
+			sender = requester
+		}
 		doReviewPR(jobCtx, app, Trigger{
 			Type:        "auto",
 			IssueNumber: pr.Number,
-			Sender:      pr.User.Login,
+			Sender:      sender,
 			Key:         fmt.Sprintf("autoreview-%d", time.Now().UnixNano()),
 		}, fresh)
 	})

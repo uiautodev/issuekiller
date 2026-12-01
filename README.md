@@ -238,7 +238,10 @@ escalation, edits to the agent's own prompts) gets the `agent:security-risk`
 label, a warning in the review and a dedicated dashboard row (**Security
 risk**); its automatic fix and merge are refused until a maintainer clears the
 label and re-reviews it. A suspicious-but-not-decisive match only adds a
-warning banner and the normal 👍 flow continues.
+warning banner and the normal 👍 flow continues. An approver's own PR, or a
+pass an approver explicitly requested, skips the scan and the agent's security
+verdict: their changes are reviewed like any other PR, so a legitimate workflow
+edit still gets a real review.
 
 Every accepted 👍 gets an 👀 reaction immediately, so you can see the daemon
 picked it up while the work is still running.

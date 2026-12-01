@@ -322,16 +322,16 @@ func TestEnqueueRequestedReview(t *testing.T) {
 	store.SetReviewPhase("acme/app", 5, "reviewed")
 
 	app.Repo.AutoReview = false
-	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "abc123", false, "human"))
+	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "abc123", false, "human"), "human")
 	router.waitInactive(ctx, "acme/app#5#review", 5*time.Second)
 	if got := atomic.LoadInt32(&prCalls); got != 1 {
 		t.Fatalf("requested review made %d PR requests, want 1", got)
 	}
 
 	// Drafts, the bot's own PRs and closed PRs stay out even when requested.
-	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "def456", true, "human"))
-	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "def456", false, "bot"))
-	router.enqueueRequestedReview(ctx, app, PullRequest{Number: 5, State: "closed"})
+	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "def456", true, "human"), "human")
+	router.enqueueRequestedReview(ctx, app, autoReviewPR(5, "def456", false, "bot"), "human")
+	router.enqueueRequestedReview(ctx, app, PullRequest{Number: 5, State: "closed"}, "human")
 	if reviewJobRunning(router.Snapshot()) {
 		t.Fatal("draft, self-authored and closed PRs must not enqueue")
 	}

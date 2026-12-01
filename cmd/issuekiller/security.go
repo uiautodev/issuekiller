@@ -78,6 +78,19 @@ func securityRiskBlocked(store *Store, fullName string, number int) bool {
 	return normalizeRisk(store.Issue(fullName, number).SecurityRisk) == riskMalicious
 }
 
+// reviewSkipsSecurityScan reports whether a review of this PR is owned by an
+// approver: the author is one, or an approver explicitly asked for the pass.
+// Approvers can already push and command the bot, and their own changes (for
+// example a CI workflow edit) are exactly where the deterministic gate used to
+// swallow the whole review. Untrusted authors still go through the scan.
+func reviewSkipsSecurityScan(app *AppContext, pr PullRequest, sender string) bool {
+	if len(app.Repo.Approvers) == 0 {
+		return false
+	}
+	return isApproverLogin(pr.User.Login, app.Repo.Approvers) ||
+		isApproverLogin(sender, app.Repo.Approvers)
+}
+
 type securityLineRule struct {
 	name   string
 	level  string

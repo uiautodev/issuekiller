@@ -272,6 +272,39 @@ func TestSecurityRiskBlockedOnlyForMalicious(t *testing.T) {
 	}
 }
 
+// An approver's own PR skips the deterministic gate: edits like a CI workflow
+// change are legitimate there, and the gate used to swallow the whole review.
+// A non-approver author stays scanned, and an approver asking for a review of
+// someone else's PR trusts that pass only.
+func TestReviewSkipsSecurityScan(t *testing.T) {
+	app := &AppContext{Repo: RepoConfig{Approvers: []string{"owner", "maintainer"}}}
+	cases := []struct {
+		name   string
+		author string
+		sender string
+		want   bool
+	}{
+		{"approver author", "owner", "", true},
+		{"approver requester", "contributor", "maintainer", true},
+		{"both", "owner", "maintainer", true},
+		{"untrusted author", "contributor", "", false},
+		{"non-approver requester", "contributor", "drive-by", false},
+		{"empty both", "", "", false},
+		{"case insensitive", "Owner", "", true},
+	}
+	for _, c := range cases {
+		pr := PullRequest{User: User{Login: c.author}}
+		if got := reviewSkipsSecurityScan(app, pr, c.sender); got != c.want {
+			t.Fatalf("%s: reviewSkipsSecurityScan = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	noApprovers := &AppContext{}
+	if reviewSkipsSecurityScan(noApprovers, PullRequest{User: User{Login: "owner"}}, "owner") {
+		t.Fatal("a repo without approvers must not trust anyone")
+	}
+}
+
 func containsString(list []string, want string) bool {
 	for _, item := range list {
 		if item == want {
