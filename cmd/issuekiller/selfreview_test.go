@@ -319,6 +319,34 @@ func TestSelfReviewMarkdown(t *testing.T) {
 	if !strings.Contains(english, "## Self-review") || !strings.Contains(english, "found nothing") {
 		t.Errorf("english section = %q", english)
 	}
+
+	// A single round must not render as "1 automatic repair rounds": the
+	// count is phrased so it stays grammatical for one and for many.
+	englishFixed := selfReviewMarkdown(en, 5, selfReviewOutcome{
+		Attempted: true,
+		Applied:   true,
+		Rounds:    1,
+		FinalOK:   true,
+		ChecksOK:  true,
+		Final:     reviewResult{Verdict: "approve"},
+	})
+	if !strings.Contains(englishFixed, "(rounds used: 1)") {
+		t.Errorf("english fixed section = %q", englishFixed)
+	}
+	englishRemaining := selfReviewMarkdown(en, 5, selfReviewOutcome{
+		Attempted: true,
+		Applied:   true,
+		Rounds:    3,
+		FinalOK:   true,
+		ChecksOK:  true,
+		Final: reviewResult{
+			Verdict:  "request_changes",
+			Findings: []reviewFinding{{Path: "a.go", Line: 7, Body: "still racy"}},
+		},
+	})
+	if !strings.Contains(englishRemaining, "(rounds used: 3)") || !strings.Contains(englishRemaining, "still open") {
+		t.Errorf("english remaining section = %q", englishRemaining)
+	}
 }
 
 // stageRunner drives doImplement without a coding-agent CLI: the implement

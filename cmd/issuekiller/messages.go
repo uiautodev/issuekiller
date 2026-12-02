@@ -171,8 +171,8 @@ var scaffoldEN = map[string]string{
 	"implement.self_review.title":            "## Self-review",
 	"implement.self_review.clean":            "✅ The pre-PR self-review found nothing to fix.",
 	"implement.self_review.missing":          "⚠️ The self-review produced no readable `review.json`, so this PR got no extra check; please look closer when approving.",
-	"implement.self_review.fixed_rounds":     "⚠️ The self-review found problems; %d automatic repair rounds ran and the checks pass again.",
-	"implement.self_review.remaining_rounds": "⚠️ The self-review found problems, and some were still open after %d automatic repair rounds; please confirm them when approving:",
+	"implement.self_review.fixed_rounds":     "⚠️ The self-review found problems; the branch was repaired automatically and the checks pass again (rounds used: %d).",
+	"implement.self_review.remaining_rounds": "⚠️ The self-review found problems, and some were still open after the automatic repairs (rounds used: %d); please confirm them when approving:",
 	"implement.self_review.recheck_missing":  "⚠️ The re-check after the repair produced no readable `review.json`, so those fixes were not reviewed; please confirm them yourself.",
 	"implement.self_review.security":         "⚠️ The self-review rated the security risk as “%s”; please confirm.",
 

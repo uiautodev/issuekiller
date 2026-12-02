@@ -467,9 +467,9 @@ posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
    a `request_changes` verdict hands the findings to the implement session
    through `modify_pr.md`, reruns `runChecksWithFixes`, commits
    (`fix: address self-review findings for #n`) and reviews once more. That
-   loop repeats while the review still asks for changes, up to
-   `selfReviewMaxRounds` (3) repair rounds — the 4th review ends the stage, and
-   its findings are the “remaining” ones. A round whose local checks fail
+   loop repeats while the review still raises a finding or asks for changes, up
+   to `selfReviewMaxRounds` (3) repair rounds — the 4th review ends the stage,
+   and its findings are the “remaining” ones. A round whose local checks fail
    blocks the issue like any failed check; a missing or unparsable
    `review.json` only warns in the PR body and never blocks. The manifest is
    read before this step so a repair round’s own `result.json` cannot replace
@@ -1175,7 +1175,7 @@ green unit check does not cover the UI; skipping this step is not allowed.
 | issue routing (`mode`, auto triage, plan vs build) | §5, §8, §14 and DEPLOY.md §4.1 |
 | a command keyword, 👍 handling, lifecycle rules | §6 |
 | the PR review command, `review.md`, review posting | §6, §8 and §17 |
-| the pre-PR self-check, `self_review.md`, its repair round | §8 and §17 |
+| the pre-PR self-check, `self_review.md`, its repair rounds | §8 and §17 |
 | the PR security scan, risk levels, `security` field or `agent:security-risk` | §5, §6, §8, §11, §15 and §17 |
 | the PR modify flow, `modify_pr.md`, push-to-head rules | §6, §8 and §17 |
 | thumbs-up semantics (`ReviewCommentID`) | §6 and §8 |
