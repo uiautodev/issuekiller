@@ -16,6 +16,38 @@ import (
 // connection cannot swallow webhooks indefinitely.
 const smeeRecycle = 30 * time.Minute
 
+// A webhook is acted on only after the event is re-read from the API, and
+// smee never replays one: when that read fails the instruction is gone unless
+// this function retries it. The proxy in front of api.github.com fails the odd
+// handshake, so a few attempts are cheaper than losing a maintainer's command.
+const (
+	fetchAttempts = 4
+	fetchBackoff  = time.Second
+)
+
+// retryFetch calls fn until it succeeds, the caller gives up or attempts run
+// out. attemptDelay is the first pause; it doubles between attempts so a blip
+// of a few seconds is covered without holding the stream for long.
+func retryFetch(ctx context.Context, log *Logger, what string, attempts int, attemptDelay time.Duration, fn func() error) error {
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || attempt == attempts {
+			break
+		}
+		log.Warn("smee: %s: %v (retry %d/%d in %s)", what, err, attempt, attempts-1, attemptDelay)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(attemptDelay):
+		}
+		attemptDelay *= 2
+	}
+	return err
+}
+
 func missingHookEvents(have []string) []string {
 	seen := map[string]bool{}
 	for _, event := range have {
@@ -189,9 +221,14 @@ func dispatchSmee(ctx context.Context, app *AppContext, router *Router, envelope
 		if payload.Action != "created" || payload.Comment.ID == 0 || payload.PullRequest.Number == 0 {
 			return
 		}
-		comment, err := app.GH.GetReviewComment(ctx, app.Repo.FullName, payload.Comment.ID)
+		var comment ReviewComment
+		err := retryFetch(ctx, log, fmt.Sprintf("fetch review comment %d", payload.Comment.ID), fetchAttempts, fetchBackoff, func() error {
+			var fetchErr error
+			comment, fetchErr = app.GH.GetReviewComment(ctx, app.Repo.FullName, payload.Comment.ID)
+			return fetchErr
+		})
 		if err != nil {
-			log.Warn("smee: fetch review comment %d: %v", payload.Comment.ID, err)
+			log.Warn("smee: fetch review comment %d gave up: %v", payload.Comment.ID, err)
 			return
 		}
 		router.HandlePRReviewComment(ctx, app.Repo.FullName, payload.PullRequest.Number, comment)
@@ -202,9 +239,14 @@ func dispatchSmee(ctx context.Context, app *AppContext, router *Router, envelope
 		if payload.Action != "submitted" || payload.Review.ID == 0 || payload.PullRequest.Number == 0 {
 			return
 		}
-		review, err := app.GH.GetReview(ctx, app.Repo.FullName, payload.PullRequest.Number, payload.Review.ID)
+		var review Review
+		err := retryFetch(ctx, log, fmt.Sprintf("fetch review %d", payload.Review.ID), fetchAttempts, fetchBackoff, func() error {
+			var fetchErr error
+			review, fetchErr = app.GH.GetReview(ctx, app.Repo.FullName, payload.PullRequest.Number, payload.Review.ID)
+			return fetchErr
+		})
 		if err != nil {
-			log.Warn("smee: fetch review %d: %v", payload.Review.ID, err)
+			log.Warn("smee: fetch review %d gave up: %v", payload.Review.ID, err)
 			return
 		}
 		router.HandlePRReview(ctx, app.Repo.FullName, payload.PullRequest.Number, review)
@@ -227,9 +269,14 @@ func dispatchSmee(ctx context.Context, app *AppContext, router *Router, envelope
 	// Re-fetch from the GitHub API so a compromised relay cannot forge a
 	// command: the authoritative body/author come from GitHub, not smee.
 	if payload.Comment.ID > 0 || envelope.Event == "issue_comment" {
-		comment, err := app.GH.GetComment(ctx, app.Repo.FullName, payload.Comment.ID)
+		var comment Comment
+		err := retryFetch(ctx, log, fmt.Sprintf("fetch comment %d", payload.Comment.ID), fetchAttempts, fetchBackoff, func() error {
+			var fetchErr error
+			comment, fetchErr = app.GH.GetComment(ctx, app.Repo.FullName, payload.Comment.ID)
+			return fetchErr
+		})
 		if err != nil {
-			log.Warn("smee: fetch comment %d: %v", payload.Comment.ID, err)
+			log.Warn("smee: fetch comment %d gave up: %v", payload.Comment.ID, err)
 			return
 		}
 		edited := payload.Action == "edited"

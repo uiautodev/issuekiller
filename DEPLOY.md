@@ -653,7 +653,9 @@ channel, registers a repository webhook (`issues`, `issue_comment`, `reaction`,
 `pull_request_review`, `pull_request_review_comment`)
 pointing at it, and keeps an SSE connection open. Every event is re-fetched from
 the GitHub API before a command, author or body is trusted, so the relay can
-never forge one. Hook failures fall back to polling. Reactions on comments
+never forge one. That re-fetch is retried (4 attempts, 1 s doubling), and the
+poll fallback re-reads issue and pull-request comments, because smee never
+replays a webhook whose fetch timed out. Reactions on comments
 (👍) and review comments/review bodies are also polled from the API, because
 GitHub does not always deliver those events.
 

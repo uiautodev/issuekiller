@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -179,5 +180,56 @@ func TestEnsureLabelsCreatesLifecycleLabels(t *testing.T) {
 	}
 	if names[awaitingLabel] != "fbca04" || names[workingLabel] != "1d76db" || names[securityLabel] != "b60205" {
 		t.Fatalf("created labels = %+v", names)
+	}
+}
+
+func TestRetryStartupOnlyRetriesTransientFailures(t *testing.T) {
+	transient := &url.Error{Op: "Get", URL: "https://api.github.com/user", Err: errors.New("TLS handshake timeout")}
+	calls := 0
+	err := retryStartup(context.Background(), 5, 0, NewSilentLogger(), func() error {
+		calls++
+		if calls < 2 {
+			return transient
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retryStartup = %v, want success on the second try", err)
+	}
+	if calls != 2 {
+		t.Fatalf("attempts = %d, want 2", calls)
+	}
+
+	// A rejected credential is final: retrying it only delays the message.
+	calls = 0
+	rejected := &APIError{Status: http.StatusUnauthorized, Message: "Bad credentials"}
+	if err := retryStartup(context.Background(), 5, 0, NewSilentLogger(), func() error {
+		calls++
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("retryStartup = %v, want the API error", err)
+	}
+	if calls != 1 {
+		t.Fatalf("attempts = %d, want 1 for a rejected token", calls)
+	}
+}
+
+func TestTransientGitHubError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"network", &url.Error{Op: "Get", URL: "https://api.github.com/user", Err: errors.New("EOF")}, true},
+		{"gateway", &APIError{Status: http.StatusBadGateway}, true},
+		{"rate limited", &APIError{Status: http.StatusTooManyRequests}, true},
+		{"unauthorized", &APIError{Status: http.StatusUnauthorized}, false},
+		{"forbidden", &APIError{Status: http.StatusForbidden}, false},
+		{"no token", errors.New("no GitHub token: run `issuekiller -init`"), false},
+	}
+	for _, test := range cases {
+		if got := transientGitHubError(test.err); got != test.want {
+			t.Errorf("%s: transientGitHubError = %v, want %v", test.name, got, test.want)
+		}
 	}
 }

@@ -334,7 +334,9 @@ func main() {
 		log.Debug("repo config: %s codingAgent=%s model=%s approvers=%s", repo.FullName, repo.CodingAgent, firstNonEmpty(repo.Model, "(default)"), strings.Join(repo.Approvers, ","))
 	}
 
-	gh, err := NewGH(proxy, log)
+	ghCtx, ghCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	gh, err := NewGHWithRetry(ghCtx, proxy, log, ghStartupAttempts, ghStartupBackoff)
+	ghCancel()
 	if err != nil {
 		if *embedded {
 			// The desktop shell has no terminal: serve the dashboard so the

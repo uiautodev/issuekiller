@@ -662,6 +662,8 @@ func doRevise(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
 		state.Phase = "pr_open"
 		state.Checks = checkResults
+		// The new head needs its own invitation; the previous one is stale.
+		state.MergePromptPending = false
 		if len(shots) > 0 {
 			state.Screenshots = shots
 		}
@@ -2066,6 +2068,9 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		state.Worktree = worktree
 		state.Checks = checkResults
 		state.Screenshots = shots
+		// A new PR owes no prompt yet; a leftover flag would post one before
+		// its own settle job has had the chance.
+		state.MergePromptPending = false
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, agentLabelForPRPush(app, ciEnabled))
 
@@ -2407,8 +2412,9 @@ func mergePrompt(app *AppContext, number int) string {
 }
 
 // postMergePrompt publishes the merge invitation after the CI gate settled, so
-// the thumbs-up target is always the newest message.
-func postMergePrompt(ctx context.Context, app *AppContext, number, rounds int) {
+// the thumbs-up target is always the newest message. The caller must be able to
+// react to a failure: the issue has nothing to approve until this lands.
+func postMergePrompt(ctx context.Context, app *AppContext, number, rounds int) error {
 	heading := app.text(number, "merge.ready")
 	note := ""
 	if rounds > 0 {
@@ -2416,13 +2422,15 @@ func postMergePrompt(ctx context.Context, app *AppContext, number, rounds int) {
 		note = "\n\n" + app.text(number, "merge.ci_fixed_body", rounds)
 	}
 	body := heading + note + "\n\n" + mergePrompt(app, number)
-	if posted, err := app.GH.PostComment(ctx, app.Repo.FullName, number, body); err == nil {
-		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
-			state.PRCommentID = posted.ID
-		})
-	} else {
-		app.Log.Warn("post merge prompt for %s#%d: %v", app.Repo.FullName, number, err)
+	posted, err := app.GH.PostComment(ctx, app.Repo.FullName, number, body)
+	if err != nil {
+		return err
 	}
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+		state.PRCommentID = posted.ID
+		state.MergePromptPending = false
+	})
+	return nil
 }
 
 // ciGateWithRepairs waits for the pull request checks and, instead of parking

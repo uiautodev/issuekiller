@@ -231,6 +231,65 @@ func NewGH(proxy *Proxy, log *Logger) (*GH, error) {
 	return NewGHWithTimeout(proxy, log, 30*time.Second)
 }
 
+// The startup credential check is the daemon's first network call, and it used
+// to be its last: a proxy that is not up yet made NewGH fail and the process
+// exit, leaving every repository unpolled until someone started it by hand.
+// Retrying covers that minute; a token GitHub actually rejects still fails
+// immediately so the message reaches the user.
+const (
+	ghStartupAttempts = 5
+	ghStartupBackoff  = 5 * time.Second
+)
+
+// NewGHWithRetry verifies the credential, retrying transient network failures
+// with a doubling backoff until attempts run out or ctx is done.
+func NewGHWithRetry(ctx context.Context, proxy *Proxy, log *Logger, attempts int, attemptDelay time.Duration) (*GH, error) {
+	var gh *GH
+	err := retryStartup(ctx, attempts, attemptDelay, log, func() error {
+		var err error
+		gh, err = NewGH(proxy, log)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return gh, nil
+}
+
+// retryStartup runs fn until it succeeds, fails for a reason retrying cannot
+// fix, or attempts run out.
+func retryStartup(ctx context.Context, attempts int, attemptDelay time.Duration, log *Logger, fn func() error) error {
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if !transientGitHubError(err) || attempt == attempts || ctx.Err() != nil {
+			return err
+		}
+		log.Warn("github client: %v (retry %d/%d in %s)", err, attempt, attempts-1, attemptDelay)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(attemptDelay):
+		}
+		attemptDelay *= 2
+	}
+	return err
+}
+
+// transientGitHubError separates a network hiccup from a credential the API
+// refused. A 401 or a missing token must not be retried: the user needs the
+// error, not a minute of waiting.
+func transientGitHubError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 func NewGHWithTimeout(proxy *Proxy, log *Logger, timeout time.Duration) (*GH, error) {
 	source, err := loadAgentTokenSource(proxy)
 	if err != nil {

@@ -123,7 +123,10 @@ Only the daemon writes `state.json`; the web UI and CLIs read it. Treat
    repository. Each repo has its own 30 s ticker, so a slow or stalled API call
    in one repository does not delay the others. The SSE stream is recycled every
    `smeeRecycle` (30 min) because an idle connection can die silently and then
-   every webhook is missed while the poller carries the load.
+   every webhook is missed while the poller carries the load. The startup
+   credential check is retried (`NewGHWithRetry`, 5 attempts, doubling from
+   `ghStartupBackoff`) while the failure is a network one: a proxy that is not
+   up yet used to make the process exit and stop every poller.
 10. `startReleaseChecker`: one more goroutine per repo with `release.enabled`,
     checking at startup and hourly (the config interval throttles the API calls).
 11. `SIGINT`/`SIGTERM` → wait for `router.Idle()` → shut down → `reexec` for
@@ -194,7 +197,9 @@ dependencies.
 `Repos[fullName].Issues["<n>"]`. Important fields: `Phase`, `Plan`,
 `SessionID` (coding-agent session), `Branch`, `Worktree`, `PRNumber`, `PRURL`,
 `PRCommentID` (the 👍 target), `StatusCommentID` (the last “needs you”
-comment, also a 👍 target), `Checks`, `Screenshots`, `BlockedReason`,
+comment, also a 👍 target), `MergePromptPending` (a green CI gate whose merge
+invitation the API refused; the poll reposts it), `Checks`, `Screenshots`,
+`BlockedReason`,
 `ProcessedComments`/`ProcessedFeedback`, `MergedAt`/`CancelledAt`,
 `ReviewedSHA` (the PR head an automatic review already covered; a pull
 request tracked only for review keeps phase empty — it is not an issue),
@@ -231,7 +236,10 @@ label cannot survive a transient error.
 ## 6. Events, commands, feedback
 
 Sources: smee relay webhook (primary) and a 30 s poller (fallback). Every event
-is re-read from the API before acting, and deliveries are de-duplicated.
+is re-read from the API before acting, and deliveries are de-duplicated. The
+re-read is retried (`retryFetch`, 4 attempts, doubling from 1 s) because smee
+never replays a webhook: dropping one on a proxy hiccup loses the command for
+good. The poller is the second net (see the PR comment scan below).
 
 `resolveCommand` (`router.go`) accepts an approver mention followed by:
 
@@ -276,9 +284,14 @@ Other rules:
   is recorded when the review is queued and again when `doReviewPR` succeeds,
   so a failed review of one head is not retried on every poll — a new push
   (new SHA) or a manual `@bot review` is the retry. The bot's own PRs are
-  covered by the issue flow's CI gate instead. PR comments are not scanned by
-  the poller: they still arrive through `issue_comment` events, so a PR costs
-  one `GET /pulls/{n}` per poll at most (only while it changes). The first
+  covered by the issue flow's CI gate instead. `issue_comment` events are still
+  the primary source for PR comments, but `PollOnce` re-reads them too
+  (`scanComments`): a webhook whose fetch failed is otherwise lost, and this is
+  what makes such a drop recoverable. A PR costs one `GET /pulls/{n}` plus one
+  `GET /issues/{n}/comments` per poll while it changes. Only comments inside
+  `commentRecoveryWindow` (30 min) are acted on; anything older is marked as
+  seen so a PR that predates the row is not replayed on every poll. Issues keep
+  the whole-history scan: a mention is usually their first comment. The first
   poll of a repository without a stored `LastPollAt` has no `since` window and
   therefore reviews the current head of every open PR once. The review is a
   board task of its own: enqueue and the manual command set `ReviewPhase` to
@@ -362,8 +375,8 @@ Other rules:
   re-checks 👍 on the plan comment, the PR announcement, the review prompt and
   a blocked task's status comment; reviewed PRs are not in a task phase, so the
   review check runs for any tracked issue with a stored `ReviewCommentID`.
-  `checkReactions`, `checkPRFeedback` and `retryBlockedCI` walk
-  `Store.IssueNumbers` instead of listing every open issue: with 7 repos the
+  `checkReactions`, `checkPRFeedback`, `retryBlockedCI` and `repostMergePrompt`
+  walk `Store.IssueNumbers` instead of listing every open issue: with 7 repos the
   listing alone cost ~3200 requests/hour, the token hit its 5000/h core limit,
   and for the rest of that hour polls returned 403 so a 👍 stayed invisible.
 - The bot answers instead of staying silent. 👀 means "seen": every approver
@@ -553,7 +566,12 @@ to `agent:working` when it starts and back to `agent:awaiting-approval` only
 after the merge prompt is posted (or the gate gives up), so a long CI wait or a
 repair round never looks like a pending 👍. The stage that opened the PR does
 the same: with workflows it leaves `agent:working` for this job, without them it
-sets `agent:awaiting-approval` because the merge prompt is in that comment.
+sets `agent:awaiting-approval` because the merge prompt is in that comment. The
+settle job runs once per push, so a merge prompt its `PostComment` could not
+deliver sets `MergePromptPending`; the 30 s poll's `repostMergePrompt` reposts
+the invitation (and the label) once the PR is open and every check is green,
+then clears the flag. Without that debt a green PR would stay on `working` with
+no comment to 👍 and nothing would resume it.
 
 **Merge** (`doMerge`) — a loop that keeps the branch landable:
 
@@ -1090,10 +1108,10 @@ keeps tests quiet. Notable coverage:
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
 | `reactions_test.go` | polled 👍 on the review prompt (approver only, consumed once) |
 | `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries |
-| `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out |
+| `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
-| `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label |
-| `gh_test.go` | label transitions and GitHub helpers |
+| `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label; a merge prompt the settle could not post is remembered and the poll reposts it once, clearing the debt |
+| `gh_test.go` | label transitions and GitHub helpers, `transientGitHubError` (network and 5xx retried, 401/403 and a missing token not), `retryStartup` stopping at a rejected credential |
 | `release_test.go` | version tag parsing, bump rules, commit classification, due check (calendar days and configured time), slot wake-up time (vs. the hourly cap), time parsing/defaults, release request body, disabled/not-due/no-commit skips |
 | `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out, the review timeout default and its own key |
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
@@ -1104,7 +1122,7 @@ keeps tests quiet. Notable coverage:
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |
-| `watcher_test.go` | `Store` round-trip, `ReviewedSHA` persistence for auto-review dedup, `ReviewPhase` persistence with an empty issue phase |
+| `watcher_test.go` | `Store` round-trip, `ReviewedSHA` persistence for auto-review dedup, `ReviewPhase` persistence with an empty issue phase, `retryFetch` recovering a transient webhook read and giving up after the last attempt or a canceled stream |
 | `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
@@ -1188,6 +1206,7 @@ green unit check does not cover the UI; skipping this step is not allowed.
 | conflict detection, `conflict_fix` prompt, merge retry rules | §8 and §9 |
 | `checks.json` / `result.json` / screenshot rules | §10 |
 | new GitHub endpoints, labels, hook events | §11 |
+| webhook delivery, its retry, the poll fallback or the startup credential check | §3, §6 and §17 |
 | worktree layout, branch naming, commit/push | §12 |
 | agent CLIs, sessions, timeouts | §13 |
 | a config key or default | §14 and DEPLOY.md §4.1 |

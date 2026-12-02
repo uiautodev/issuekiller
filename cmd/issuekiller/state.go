@@ -51,8 +51,12 @@ type IssueState struct {
 	PRNumber          int     `json:"prNumber,omitempty"`
 	PRURL             string  `json:"prUrl,omitempty"`
 	PRCommentID       int64   `json:"prCommentId,omitempty"`
-	ReviewID          int64   `json:"reviewId,omitempty"`
-	ReviewCommentID   int64   `json:"reviewCommentId,omitempty"`
+	// MergePromptPending means the CI gate went green but posting the merge
+	// invitation failed (a GitHub hiccup). Without the flag the issue would
+	// stay on pr_open with no comment to approve, so the next poll reposts it.
+	MergePromptPending bool  `json:"mergePromptPending,omitempty"`
+	ReviewID           int64 `json:"reviewId,omitempty"`
+	ReviewCommentID    int64 `json:"reviewCommentId,omitempty"`
 	// ReviewedSHA is the PR head an automatic review already covered, so a
 	// redelivered webhook or the next poll cannot restart it.
 	ReviewedSHA string `json:"reviewedSha,omitempty"`

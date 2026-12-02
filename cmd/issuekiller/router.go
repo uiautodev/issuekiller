@@ -327,7 +327,15 @@ func (r *Router) ciSettler(fullName string, app *AppContext) func(number int) {
 			app.GH.SetAgentState(jobCtx, fullName, number, workingLabel)
 			if ready, rounds := settleCIGate(jobCtx, app, issue, pr); ready {
 				app.GH.SetAgentState(jobCtx, fullName, number, awaitingLabel)
-				postMergePrompt(jobCtx, app, number, rounds)
+				if err := postMergePrompt(jobCtx, app, number, rounds); err != nil {
+					// A finished PR must not depend on one comment write: without
+					// the invitation nothing is left to approve, so the poll
+					// reposts it (and the label) until it lands.
+					app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
+						state.MergePromptPending = true
+					})
+					app.Log.Warn("post merge prompt for %s#%d: %v (will retry on the next poll)", fullName, number, err)
+				}
 			}
 		})
 	}
@@ -848,6 +856,43 @@ func (r *Router) retryBlockedCI(ctx context.Context, app *AppContext) {
 		if r.enqueue(app.Repo.FullName, key, stageWork, r.retryBlockedCIMergeJob(app, number)) {
 			r.log.Info("blocked task %s#%d has green checks; retrying the merge", app.Repo.FullName, number)
 		}
+	}
+}
+
+// repostMergePrompt repays a merge invitation the CI gate could not post. The
+// issue is parked on pr_open with green checks but no comment for the approver
+// to thumbs-up, so without this pass nothing would ever resume it. The 30 s
+// poll retries the write and clears MergePromptPending once it lands.
+func (r *Router) repostMergePrompt(ctx context.Context, app *AppContext) {
+	for _, number := range app.Store.IssueNumbers(app.Repo.FullName) {
+		st := r.store.Issue(app.Repo.FullName, number)
+		if st.Phase != "pr_open" || !st.MergePromptPending || st.PRNumber == 0 {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
+		if r.jobPending(key) || r.jobPending(key+"#ci") {
+			// A push, revise or gate owns the issue; its own success path either
+			// posts the invitation or leaves the debt for the next scan.
+			continue
+		}
+		issue, err := app.GH.GetIssue(ctx, app.Repo.FullName, number)
+		if err != nil || issue.State != "open" {
+			continue
+		}
+		pr, err := app.GH.GetPR(ctx, app.Repo.FullName, st.PRNumber)
+		if err != nil || pr.State != "open" {
+			continue
+		}
+		runs, err := app.GH.ListCheckRuns(ctx, app.Repo.FullName, pr.Head.SHA)
+		if err != nil || !checksAllGreen(runs) {
+			continue
+		}
+		app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
+		if err := postMergePrompt(ctx, app, number, 0); err != nil {
+			r.log.Warn("repost merge prompt for %s#%d: %v", app.Repo.FullName, number, err)
+			continue
+		}
+		r.log.Info("merge prompt for %s#%d was never posted; retried", app.Repo.FullName, number)
 	}
 }
 
@@ -2110,6 +2155,53 @@ func (r *Router) StartupScan(ctx context.Context) {
 	}
 }
 
+// commentRecoveryWindow bounds the pull-request half of scanComments. An
+// issue's whole history is fair game (a mention is usually the first comment),
+// but a PR already carries instructions the daemon acted on before it knew the
+// row: only a comment this recent can be one that a lost webhook swallowed.
+const commentRecoveryWindow = 30 * time.Minute
+
+// scanComments re-reads an issue or pull request and routes every comment the
+// state has not handled yet, then marks the whole listing as seen. Pull
+// requests pass commentRecoveryWindow so an old instruction is recorded without
+// being carried out hours later; issues pass 0 and see every comment.
+func (r *Router) scanComments(ctx context.Context, app *AppContext, number int, window time.Duration) int {
+	comments, err := app.GH.ListComments(ctx, app.Repo.FullName, number)
+	if err != nil {
+		return 0
+	}
+	fresh := 0
+	cutoff := time.Time{}
+	if window > 0 {
+		cutoff = time.Now().Add(-window)
+	}
+	for _, comment := range comments {
+		if app.Store.IsCommentProcessed(app.Repo.FullName, number, comment.ID) {
+			continue
+		}
+		if !cutoff.IsZero() && !comment.CreatedAt.IsZero() && comment.CreatedAt.Before(cutoff) {
+			continue
+		}
+		fresh++
+		r.HandleTrigger(ctx, app.Repo.FullName, Trigger{
+			Type:        "comment",
+			IssueNumber: number,
+			CommentID:   comment.ID,
+			CommentBody: comment.Body,
+			Sender:      comment.User.Login,
+			Key:         fmt.Sprintf("poll-%d", comment.ID),
+		})
+	}
+	ids := make([]int64, 0, len(comments))
+	last := int64(0)
+	for _, comment := range comments {
+		ids = append(ids, comment.ID)
+		last = comment.ID
+	}
+	app.Store.MarkComments(app.Repo.FullName, number, ids, last)
+	return fresh
+}
+
 func (r *Router) PollOnce(ctx context.Context, fullName string) {
 	app := r.contexts[fullName]
 	if app == nil {
@@ -2136,9 +2228,6 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 	freshComments := 0
 	for _, issue := range issues {
 		number := issue.Number
-		// A pull request feeds only the auto-review fallback (the webhook
-		// is the primary source); its comments still arrive through
-		// issue_comment events, so the comment scan below stays issue-only.
 		if issue.PullRequest != nil {
 			if issue.State == "open" && app.Repo.AutoReview {
 				if pr, prErr := app.GH.GetPR(ctx, fullName, number); prErr == nil {
@@ -2146,6 +2235,13 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 				} else {
 					r.log.Debug("poll %s: fetch PR %d: %v", fullName, number, prErr)
 				}
+			}
+			// issue_comment events are still the primary source for PR
+			// comments, but smee never replays one: a fetch that times out
+			// behind the proxy drops the instruction for good. Re-reading the
+			// recent comments here is what makes that drop recoverable.
+			if issue.State == "open" {
+				freshComments += r.scanComments(ctx, app, number, commentRecoveryWindow)
 			}
 			continue
 		}
@@ -2181,35 +2277,12 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 		}
 		// Even untracked issues are scanned: a mention in a comment (rather
 		// than the body) is what usually starts the flow.
-		comments, listErr := app.GH.ListComments(ctx, fullName, number)
-		if listErr != nil {
-			continue
-		}
-		for _, comment := range comments {
-			if app.Store.IsCommentProcessed(fullName, number, comment.ID) {
-				continue
-			}
-			freshComments++
-			r.HandleTrigger(ctx, fullName, Trigger{
-				Type:        "comment",
-				IssueNumber: number,
-				CommentID:   comment.ID,
-				CommentBody: comment.Body,
-				Sender:      comment.User.Login,
-				Key:         fmt.Sprintf("poll-%d", comment.ID),
-			})
-		}
-		ids := make([]int64, 0, len(comments))
-		last := int64(0)
-		for _, comment := range comments {
-			ids = append(ids, comment.ID)
-			last = comment.ID
-		}
-		app.Store.MarkComments(fullName, number, ids, last)
+		freshComments += r.scanComments(ctx, app, number, 0)
 	}
 	r.checkReactions(ctx, app)
 	r.checkPRFeedback(ctx, app)
 	r.retryBlockedCI(ctx, app)
+	r.repostMergePrompt(ctx, app)
 	r.log.Debug("poll %s: handled %d new comments", fullName, freshComments)
 	app.Store.UpdateMeta(fullName, func(meta *RepoMeta) {
 		meta.LastPollAt = nowISO()

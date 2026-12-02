@@ -172,3 +172,149 @@ func TestCISettleMovesTheLifecycleLabel(t *testing.T) {
 		t.Fatalf("label transitions = %v, want %v", transitions, want)
 	}
 }
+
+// The settle job cannot retry on its own: it runs once per push. A failed
+// comment write must be remembered so the poll can repay it.
+func TestCISettleRemembersAFailedMergePrompt(t *testing.T) {
+	store := newTestStore(t)
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "pr_open"
+		st.PRNumber = 7
+	})
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 5, "state": "open"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/7":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 7, "state": "open",
+				"head": map[string]any{"sha": "abc123"},
+				"base": map[string]any{"ref": "master"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/actions/workflows":
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 1})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/abc123/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": 1,
+				"check_runs":  []map[string]any{{"name": "test", "status": "completed", "conclusion": "success"}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"name": workingLabel}})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/labels/"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	app := &AppContext{
+		Cfg:        &Config{},
+		Repo:       RepoConfig{FullName: "acme/app", Language: "en"},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(
+		&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app},
+		"bot", store, NewSilentLogger(),
+	)
+
+	app.EnqueueCI(5)
+	router.waitCISettle(context.Background(), "acme/app", 5)
+
+	st := store.Issue("acme/app", 5)
+	if st.Phase != "pr_open" {
+		t.Fatalf("phase = %q, want pr_open", st.Phase)
+	}
+	if !st.MergePromptPending {
+		t.Fatal("a failed merge prompt was not remembered for the poll")
+	}
+}
+
+// A green settle whose merge prompt could not be posted leaves the issue on
+// pr_open with nothing to approve. The poll must retry the write instead of
+// keeping the task on "working" forever.
+func TestPollRetriesAMergePromptThatNeverPosted(t *testing.T) {
+	store := newTestStore(t)
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "pr_open"
+		st.PRNumber = 7
+		st.MergePromptPending = true
+	})
+	failPost := true
+	comments := 0
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 5, "state": "open"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/7":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 7, "state": "open",
+				"head": map[string]any{"sha": "abc123"},
+				"base": map[string]any{"ref": "master"},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/abc123/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": 1,
+				"check_runs":  []map[string]any{{"name": "test", "status": "completed", "conclusion": "success"}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"name": workingLabel}})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/labels/"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			if failPost {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			comments++
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 4242})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	app := &AppContext{
+		Cfg:        &Config{},
+		Repo:       RepoConfig{FullName: "acme/app", Language: "en"},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(
+		&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app},
+		"bot", store, NewSilentLogger(),
+	)
+
+	router.repostMergePrompt(context.Background(), app)
+	if !store.Issue("acme/app", 5).MergePromptPending {
+		t.Fatal("MergePromptPending was cleared although the prompt never posted")
+	}
+
+	failPost = false
+	router.repostMergePrompt(context.Background(), app)
+	st := store.Issue("acme/app", 5)
+	if st.MergePromptPending {
+		t.Fatal("MergePromptPending stayed set after the retry posted the prompt")
+	}
+	if st.PRCommentID != 4242 {
+		t.Fatalf("PRCommentID = %d, want the retried prompt 4242", st.PRCommentID)
+	}
+	if comments != 1 {
+		t.Fatalf("posted %d merge prompts, want 1", comments)
+	}
+
+	// The debt is settled: a further scan must not post another invitation.
+	router.repostMergePrompt(context.Background(), app)
+	if comments != 1 {
+		t.Fatalf("posted %d merge prompts, want no duplicate after the retry", comments)
+	}
+}

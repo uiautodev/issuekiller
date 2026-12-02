@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,7 +99,7 @@ func pollAPI(t *testing.T, prCalls *int32) (*GH, *callLog) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(autoReviewPR(5, "abc123", true, "human"))
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/7/comments":
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
 			_, _ = w.Write([]byte("[]"))
 		default:
 			_, _ = w.Write([]byte("{}"))
@@ -129,12 +131,16 @@ func TestPollOnceAutoReviewFallback(t *testing.T) {
 		t.Fatalf("ReviewedSHA = %q, want the polled head", got)
 	}
 
-	// The poller lists pull requests for the fallback but never scans their
-	// comments: those still arrive through issue_comment events.
+	// The poller re-reads PR comments as well: smee never replays a webhook
+	// whose fetch failed, so this scan is what makes such a drop recoverable.
+	scanned := false
 	for _, call := range calls.snapshot() {
 		if call.method == http.MethodGet && call.path == "/repos/acme/app/issues/5/comments" {
-			t.Fatalf("poller scanned the PR's comments: %+v", call)
+			scanned = true
 		}
+	}
+	if !scanned {
+		t.Fatal("the poller did not scan the PR's comments")
 	}
 
 	// The next poll sees the same head and must not queue a second review.
@@ -144,6 +150,135 @@ func TestPollOnceAutoReviewFallback(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&prCalls); got != 3 {
 		t.Fatalf("PR requests = %d, want 3 (second poll fetch only)", got)
+	}
+}
+
+// A comment the webhook dropped still reaches the router on the next poll.
+func TestPollOnceRecoversAWebhookDroppedPRComment(t *testing.T) {
+	const commentID = 9001
+	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 5, "state": "open", "pull_request": map[string]any{}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/5/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         commentID,
+				"body":       "@bot please look at this",
+				"user":       map[string]any{"login": "visitor"},
+				"created_at": time.Now().UTC().Format(time.RFC3339),
+			}})
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	})
+	store := newTestStore(t)
+	app := &AppContext{
+		Repo:       RepoConfig{FullName: "acme/app", Name: "app", Approvers: []string{"owner"}},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app}, "bot", store, NewSilentLogger())
+
+	router.PollOnce(context.Background(), "acme/app")
+
+	if !store.IsCommentProcessed("acme/app", 5, commentID) {
+		t.Fatal("the recovered comment was not marked as handled")
+	}
+	reacted := false
+	for _, call := range calls.snapshot() {
+		if call.method == http.MethodPost && strings.HasSuffix(call.path, fmt.Sprintf("/comments/%d/reactions", commentID)) {
+			reacted = true
+		}
+	}
+	if !reacted {
+		t.Fatalf("the recovered mention never reached the router: %+v", calls.snapshot())
+	}
+}
+
+// A PR carries instructions from before the daemon knew the row; only a
+// comment inside the recovery window may be carried out, older ones are
+// recorded so they do not come back on every poll.
+func TestPollOnceIgnoresStalePRComments(t *testing.T) {
+	const commentID = 9002
+	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 5, "state": "open", "pull_request": map[string]any{}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/5/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         commentID,
+				"body":       "@bot an instruction from hours ago",
+				"user":       map[string]any{"login": "visitor"},
+				"created_at": time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+			}})
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	})
+	store := newTestStore(t)
+	app := &AppContext{
+		Repo:       RepoConfig{FullName: "acme/app", Name: "app", Approvers: []string{"owner"}},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app}, "bot", store, NewSilentLogger())
+
+	router.PollOnce(context.Background(), "acme/app")
+
+	if !store.IsCommentProcessed("acme/app", 5, commentID) {
+		t.Fatal("a stale comment must be recorded so it is not re-read every poll")
+	}
+	for _, call := range calls.snapshot() {
+		if call.method == http.MethodPost && strings.HasSuffix(call.path, fmt.Sprintf("/comments/%d/reactions", commentID)) {
+			t.Fatalf("a stale comment was acted on: %+v", call)
+		}
+	}
+}
+
+// Old issues keep the whole-history scan: a mention on a fresh issue is
+// usually the first comment and may be hours old by the time the row exists.
+func TestPollOnceScansWholeIssueHistory(t *testing.T) {
+	const commentID = 9003
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 7, "state": "open"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/7/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         commentID,
+				"body":       "@bot plan this",
+				"user":       map[string]any{"login": "visitor"},
+				"created_at": time.Now().Add(-6 * time.Hour).UTC().Format(time.RFC3339),
+			}})
+		default:
+			_, _ = w.Write([]byte("{}"))
+		}
+	})
+	store := newTestStore(t)
+	app := &AppContext{
+		Repo:       RepoConfig{FullName: "acme/app", Name: "app", Approvers: []string{"owner"}},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app}, "bot", store, NewSilentLogger())
+
+	router.PollOnce(context.Background(), "acme/app")
+
+	if !store.IsCommentProcessed("acme/app", 7, commentID) {
+		t.Fatal("an issue comment is never too old to be picked up")
 	}
 }
 
