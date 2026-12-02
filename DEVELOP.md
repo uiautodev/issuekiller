@@ -466,13 +466,16 @@ posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
    verdict/summary/security/comments contract as the review stage. A finding or
    a `request_changes` verdict hands the findings to the implement session
    through `modify_pr.md`, reruns `runChecksWithFixes`, commits
-   (`fix: address self-review findings for #n`) and reviews once more; there is
-   never a second repair round. A re-check whose local checks fail blocks the
-   issue like any failed check; a missing or unparsable `review.json` only warns
-   in the PR body and never blocks. The manifest is read before this step so a
-   repair round’s own `result.json` cannot replace the implementation summary.
-   The outcome (clean, repaired, remaining findings, not reviewed) is appended
-   to the PR body and the “实现完成” comment.
+   (`fix: address self-review findings for #n`) and reviews once more. That
+   loop repeats while the review still asks for changes, up to
+   `selfReviewMaxRounds` (3) repair rounds — the 4th review ends the stage, and
+   its findings are the “remaining” ones. A round whose local checks fail
+   blocks the issue like any failed check; a missing or unparsable
+   `review.json` only warns in the PR body and never blocks. The manifest is
+   read before this step so a repair round’s own `result.json` cannot replace
+   the implementation summary. The outcome (clean, how many rounds ran,
+   remaining findings, not reviewed) is appended to the PR body and the
+   “实现完成” comment.
 4. Push, create the PR (`Closes #n` in the body), post the “实现完成” comment,
    then hand CI to the `ci` queue (`app.EnqueueCI`).
 
@@ -776,7 +779,8 @@ stay exempt: for them a long generation looks exactly like a hang.
 
 Parsed in `config.go`, documented in DEPLOY.md §4.1. Defaults that matter to
 the code: `pollIntervalSec` 30, `webhook` true, `maxFixRounds` 3 (local checks
-**and** CI repair rounds), `planParallel` 5, `implementParallel` 1,
+**and** CI repair rounds; the pre-PR self-check has its own constant
+`selfReviewMaxRounds` = 3), `planParallel` 5, `implementParallel` 1,
 `planTimeoutMin` 15, `reviewTimeoutMin` 30, `implementTimeoutMin` 60, `webPort` 0 (off), `selfUpdate`
 false, `updateProxy` empty (direct downloads only; a wrong or unreachable
 mirror is ignored), `worktreeRoot` = state dir, `language` `auto` (the coding
@@ -1091,7 +1095,7 @@ keeps tests quiet. Notable coverage:
 | `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out, the review timeout default and its own key |
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
-| `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), one repair round only, remaining findings recorded without looping, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, missing file, `autoReview` off) |
+| `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped at `selfReviewMaxRounds` (3), remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 3 rounds, missing file, `autoReview` off) |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start |
 | `runner_test.go` | per-agent argv construction, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
