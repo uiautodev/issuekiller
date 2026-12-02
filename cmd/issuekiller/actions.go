@@ -1959,6 +1959,14 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 			},
 			repair: func(ctx context.Context, instructions string) ([]CheckResult, bool, error) {
 				fixRound++
+				// The PR does not exist yet, so the issue thread is the only
+				// place the owner can see that a round is running. Nothing is
+				// stored as a status comment: a 👍 here must not retry the task.
+				_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
+					fmt.Sprintf(app.text(number, "implement.self_review.repair.title"), fixRound, selfReviewMaxRounds),
+					"",
+					app.text(number, "implement.self_review.repair.hint"),
+				}, "\n"))
 				return repairSelfReview(ctx, app, runner, sessionID, issue, worktree, branch, runDir, fixRound, instructions)
 			},
 		})

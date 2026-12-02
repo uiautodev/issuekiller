@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -464,6 +465,7 @@ func TestDoImplementSelfReview(t *testing.T) {
 
 			local := triageTestRepo(t)
 			body := ""
+			var comments []string
 			gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/5/comments"):
@@ -477,6 +479,10 @@ func TestDoImplementSelfReview(t *testing.T) {
 					body = pr["body"]
 					_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "html_url": "https://github.com/o/r/pull/12"})
 				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/5/comments"):
+					payload, _ := io.ReadAll(r.Body)
+					var comment map[string]string
+					_ = json.Unmarshal(payload, &comment)
+					comments = append(comments, comment["body"])
 					_ = json.NewEncoder(w).Encode(map[string]any{"id": 77})
 				default:
 					_, _ = w.Write([]byte("{}"))
@@ -514,6 +520,27 @@ func TestDoImplementSelfReview(t *testing.T) {
 			}
 			if state := store.Issue("o/r", 5); state.Phase != "pr_open" || state.PRNumber != 12 {
 				t.Fatalf("state = %+v, want the PR opened", state)
+			}
+
+			// Every repair round leaves one short note on the issue so the
+			// owner sees the self-check working before the PR exists.
+			var roundNotes []string
+			for _, comment := range comments {
+				if strings.Contains(comment, "正在自动修复（第") {
+					roundNotes = append(roundNotes, comment)
+				}
+			}
+			if len(roundNotes) != tc.wantRepair {
+				t.Fatalf("round comments = %d, want %d: %v", len(roundNotes), tc.wantRepair, comments)
+			}
+			for i, note := range roundNotes {
+				want := fmt.Sprintf("第 %d/%d 轮", i+1, selfReviewMaxRounds)
+				if !strings.Contains(note, want) {
+					t.Errorf("round comment %d missing %q:\n%s", i+1, want, note)
+				}
+			}
+			if state := store.Issue("o/r", 5); state.StatusCommentID != 0 {
+				t.Errorf("progress comment stored as a status comment (id %d)", state.StatusCommentID)
 			}
 			for _, want := range tc.wantBody {
 				if !strings.Contains(body, want) {

@@ -327,7 +327,9 @@ local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to
 the implementation session, fixed, re-checked and committed; that repair loop
 runs at most 3 rounds (`selfReviewMaxRounds`) and stops as soon as a re-check
-approves. Budget for the worst case: 4 self-reviews (each `planTimeoutMin`) plus
+approves. Each round posts a short progress note on the issue thread, so the
+owner can tell the self-check is working before the PR exists. Budget for the
+worst case: 4 self-reviews (each `planTimeoutMin`) plus
 3 repair rounds, and every repair reruns `runChecksWithFixes`, which may add up
 to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
 therefore occupy the implement worker for hours; the `implementParallel` worker
