@@ -325,11 +325,20 @@ still fails and is retried by a new push or a manual command.
 The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to
-the implementation session, fixed once, re-checked and committed; the PR body
-and the “implemented” comment record whether the branch was clean, repaired, or
-still has open findings. A self-review that produces no `review.json` only adds
-a warning — it never blocks the PR. With `autoReview: false` this extra pass is
-skipped, so each issue costs exactly one implementation run.
+the implementation session, fixed, re-checked and committed; that repair loop
+runs at most 3 rounds (`selfReviewMaxRounds`) and stops as soon as a re-check
+approves. Each round posts a short progress note on the issue thread, so the
+owner can tell the self-check is working before the PR exists. Budget for the
+worst case: 4 self-reviews (each `planTimeoutMin`) plus
+3 repair rounds, and every repair reruns `runChecksWithFixes`, which may add up
+to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
+therefore occupy the implement worker for hours; the `implementParallel` worker
+count is what keeps such an issue from stalling the rest of the queue. The PR
+body and the “implemented” comment record whether the branch was clean, how many
+rounds ran, or that it still has open findings. A self-review that produces no
+`review.json` only adds a warning — it never blocks the PR. With
+`autoReview: false` this extra pass is skipped, so each issue costs exactly one
+implementation run.
 
 Each review first runs a deterministic security scan over the PR diff. A clean
 diff continues with the normal review and the project's tests. A diff that

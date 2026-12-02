@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -57,7 +58,7 @@ func TestRunSelfReviewApprovesWithoutRepair(t *testing.T) {
 	}
 }
 
-func TestRunSelfReviewRepairsExactlyOnce(t *testing.T) {
+func TestRunSelfReviewRepairsOnceWhenTheRecheckApproves(t *testing.T) {
 	var reviews, repairs int
 	var instructions string
 	out := runSelfReview(context.Background(), selfReviewSteps{
@@ -86,7 +87,7 @@ func TestRunSelfReviewRepairsExactlyOnce(t *testing.T) {
 			t.Errorf("repair instructions missing %q:\n%s", want, instructions)
 		}
 	}
-	if !out.Applied || !out.FinalOK || !out.ChecksOK {
+	if !out.Applied || out.Rounds != 1 || !out.FinalOK || !out.ChecksOK {
 		t.Fatalf("outcome = %+v", out)
 	}
 	if selfReviewNeedsFix(out.Final) {
@@ -97,7 +98,30 @@ func TestRunSelfReviewRepairsExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestRunSelfReviewRecordsRemainingFindingsWithoutLooping(t *testing.T) {
+func TestRunSelfReviewStopsRepairingWhenTheRecheckApproves(t *testing.T) {
+	reviews, repairs := 0, 0
+	out := runSelfReview(context.Background(), selfReviewSteps{
+		review: func(context.Context) (reviewResult, bool) {
+			reviews++
+			if reviews <= 2 {
+				return reviewResult{Verdict: "request_changes", Findings: []reviewFinding{{Path: "a.go", Line: 1, Body: "bug"}}}, true
+			}
+			return reviewResult{Verdict: "approve"}, true
+		},
+		repair: func(context.Context, string) ([]CheckResult, bool, error) {
+			repairs++
+			return nil, true, nil
+		},
+	})
+	if reviews != 3 || repairs != 2 {
+		t.Fatalf("reviews = %d, repairs = %d; want 3 and 2", reviews, repairs)
+	}
+	if !out.Applied || out.Rounds != 2 || selfReviewNeedsFix(out.Final) {
+		t.Fatalf("outcome = %+v", out)
+	}
+}
+
+func TestRunSelfReviewCapsRepairRounds(t *testing.T) {
 	reviews, repairs := 0, 0
 	finding := reviewResult{
 		Verdict:  "comment",
@@ -113,10 +137,10 @@ func TestRunSelfReviewRecordsRemainingFindingsWithoutLooping(t *testing.T) {
 			return nil, true, nil
 		},
 	})
-	if reviews != 2 || repairs != 1 {
-		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1 (one repair round only)", reviews, repairs)
+	if reviews != 4 || repairs != 3 {
+		t.Fatalf("reviews = %d, repairs = %d; want 4 and 3 (selfReviewMaxRounds caps the loop)", reviews, repairs)
 	}
-	if !out.Applied || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
+	if !out.Applied || out.Rounds != 3 || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
 		t.Fatalf("outcome = %+v", out)
 	}
 }
@@ -152,7 +176,7 @@ func TestRunSelfReviewStopsWhenChecksFailAfterRepair(t *testing.T) {
 	if reviews != 1 {
 		t.Fatalf("reviews = %d, want 1: the stage blocks on the failed checks", reviews)
 	}
-	if !out.Applied || out.ChecksOK || !out.FinalOK {
+	if !out.Applied || out.Rounds != 1 || out.ChecksOK || !out.FinalOK {
 		t.Fatalf("outcome = %+v", out)
 	}
 	if len(out.Checks) != 1 || out.Checks[0].OK {
@@ -161,16 +185,18 @@ func TestRunSelfReviewStopsWhenChecksFailAfterRepair(t *testing.T) {
 }
 
 func TestRunSelfReviewRepairErrorIsReported(t *testing.T) {
+	reviews := 0
 	out := runSelfReview(context.Background(), selfReviewSteps{
 		review: func(context.Context) (reviewResult, bool) {
+			reviews++
 			return reviewResult{Verdict: "request_changes"}, true
 		},
 		repair: func(context.Context, string) ([]CheckResult, bool, error) {
 			return nil, false, context.Canceled
 		},
 	})
-	if !out.Applied || out.Err == nil {
-		t.Fatalf("outcome = %+v", out)
+	if reviews != 1 || !out.Applied || out.Rounds != 1 || out.Err == nil {
+		t.Fatalf("reviews = %d, outcome = %+v", reviews, out)
 	}
 }
 
@@ -232,17 +258,19 @@ func TestSelfReviewMarkdown(t *testing.T) {
 	fixed := selfReviewMarkdown(zh, 5, selfReviewOutcome{
 		Attempted: true,
 		Applied:   true,
+		Rounds:    2,
 		FinalOK:   true,
 		ChecksOK:  true,
 		Final:     reviewResult{Verdict: "approve", Summary: "已补上超时。"},
 	})
-	if !strings.Contains(fixed, "已自动修复一轮") || !strings.Contains(fixed, "已补上超时。") {
+	if !strings.Contains(fixed, "已自动修复 2 轮") || !strings.Contains(fixed, "已补上超时。") {
 		t.Errorf("fixed section = %q", fixed)
 	}
 
 	remaining := selfReviewMarkdown(zh, 5, selfReviewOutcome{
 		Attempted: true,
 		Applied:   true,
+		Rounds:    3,
 		FinalOK:   true,
 		ChecksOK:  true,
 		Final: reviewResult{
@@ -251,7 +279,7 @@ func TestSelfReviewMarkdown(t *testing.T) {
 			Findings: []reviewFinding{{Path: "a.go", Line: 7, Body: "line one\nline two"}},
 		},
 	})
-	for _, want := range []string{"仍有未解决的意见", "`a.go:7`", "line one line two", "仍有一处竞态。"} {
+	for _, want := range []string{"自动修复 3 轮后仍有未解决的意见", "`a.go:7`", "line one line two", "仍有一处竞态。"} {
 		if !strings.Contains(remaining, want) {
 			t.Errorf("remaining section missing %q:\n%s", want, remaining)
 		}
@@ -291,6 +319,34 @@ func TestSelfReviewMarkdown(t *testing.T) {
 	})
 	if !strings.Contains(english, "## Self-review") || !strings.Contains(english, "found nothing") {
 		t.Errorf("english section = %q", english)
+	}
+
+	// A single round must not render as "1 automatic repair rounds": the
+	// count is phrased so it stays grammatical for one and for many.
+	englishFixed := selfReviewMarkdown(en, 5, selfReviewOutcome{
+		Attempted: true,
+		Applied:   true,
+		Rounds:    1,
+		FinalOK:   true,
+		ChecksOK:  true,
+		Final:     reviewResult{Verdict: "approve"},
+	})
+	if !strings.Contains(englishFixed, "(rounds used: 1)") {
+		t.Errorf("english fixed section = %q", englishFixed)
+	}
+	englishRemaining := selfReviewMarkdown(en, 5, selfReviewOutcome{
+		Attempted: true,
+		Applied:   true,
+		Rounds:    3,
+		FinalOK:   true,
+		ChecksOK:  true,
+		Final: reviewResult{
+			Verdict:  "request_changes",
+			Findings: []reviewFinding{{Path: "a.go", Line: 7, Body: "still racy"}},
+		},
+	})
+	if !strings.Contains(englishRemaining, "(rounds used: 3)") || !strings.Contains(englishRemaining, "still open") {
+		t.Errorf("english remaining section = %q", englishRemaining)
 	}
 }
 
@@ -366,15 +422,26 @@ func TestDoImplementSelfReview(t *testing.T) {
 			wantBody:   []string{"## 自检", "没有发现问题", "改动符合计划。"},
 		},
 		{
-			name:       "findings are repaired once and the section records it",
+			name:       "findings are repaired until the re-check approves",
 			autoReview: true,
 			reviewJSON: []string{
 				`{"verdict":"request_changes","summary":"缺少超时。","comments":[{"path":"fix.txt","line":1,"body":"没有超时"}]}`,
+				`{"verdict":"request_changes","summary":"还没修好。","comments":[{"path":"fix.txt","line":2,"body":"仍没有超时"}]}`,
 				`{"verdict":"approve","summary":"已补上超时。"}`,
 			},
-			wantReview: 2,
-			wantRepair: 1,
-			wantBody:   []string{"## 自检", "已自动修复一轮", "已补上超时。"},
+			wantReview: 3,
+			wantRepair: 2,
+			wantBody:   []string{"## 自检", "已自动修复 2 轮", "已补上超时。"},
+		},
+		{
+			name:       "persistent findings stop after three repair rounds",
+			autoReview: true,
+			reviewJSON: []string{
+				`{"verdict":"request_changes","summary":"一直没修好。","comments":[{"path":"fix.txt","line":1,"body":"没有超时"}]}`,
+			},
+			wantReview: 4,
+			wantRepair: 3,
+			wantBody:   []string{"## 自检", "自动修复 3 轮后仍有未解决的意见", "一直没修好。", "`fix.txt:1`", "没有超时"},
 		},
 		{
 			name:       "a missing review.json still opens the PR",
@@ -398,6 +465,7 @@ func TestDoImplementSelfReview(t *testing.T) {
 
 			local := triageTestRepo(t)
 			body := ""
+			var comments []string
 			gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/5/comments"):
@@ -411,6 +479,10 @@ func TestDoImplementSelfReview(t *testing.T) {
 					body = pr["body"]
 					_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "html_url": "https://github.com/o/r/pull/12"})
 				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/5/comments"):
+					payload, _ := io.ReadAll(r.Body)
+					var comment map[string]string
+					_ = json.Unmarshal(payload, &comment)
+					comments = append(comments, comment["body"])
 					_ = json.NewEncoder(w).Encode(map[string]any{"id": 77})
 				default:
 					_, _ = w.Write([]byte("{}"))
@@ -448,6 +520,27 @@ func TestDoImplementSelfReview(t *testing.T) {
 			}
 			if state := store.Issue("o/r", 5); state.Phase != "pr_open" || state.PRNumber != 12 {
 				t.Fatalf("state = %+v, want the PR opened", state)
+			}
+
+			// Every repair round leaves one short note on the issue so the
+			// owner sees the self-check working before the PR exists.
+			var roundNotes []string
+			for _, comment := range comments {
+				if strings.Contains(comment, "正在自动修复（第") {
+					roundNotes = append(roundNotes, comment)
+				}
+			}
+			if len(roundNotes) != tc.wantRepair {
+				t.Fatalf("round comments = %d, want %d: %v", len(roundNotes), tc.wantRepair, comments)
+			}
+			for i, note := range roundNotes {
+				want := fmt.Sprintf("第 %d/%d 轮", i+1, selfReviewMaxRounds)
+				if !strings.Contains(note, want) {
+					t.Errorf("round comment %d missing %q:\n%s", i+1, want, note)
+				}
+			}
+			if state := store.Issue("o/r", 5); state.StatusCommentID != 0 {
+				t.Errorf("progress comment stored as a status comment (id %d)", state.StatusCommentID)
 			}
 			for _, want := range tc.wantBody {
 				if !strings.Contains(body, want) {

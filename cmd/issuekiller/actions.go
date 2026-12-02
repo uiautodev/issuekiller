@@ -1571,7 +1571,7 @@ func finishMergedPR(ctx context.Context, app *AppContext, number int) {
 
 // selfReviewOutcome is the result of the pre-PR self-check. The stage renders
 // it into the PR body and the "implemented" comment so the approver can see
-// whether the branch needed a repair round and what is left.
+// how many repair rounds the branch needed and what is left.
 type selfReviewOutcome struct {
 	// Attempted is false when autoReview is off: nothing ran and nothing is
 	// added to the PR.
@@ -1579,8 +1579,11 @@ type selfReviewOutcome struct {
 	// Missing marks a self-check that produced no usable review.json. It never
 	// blocks the PR; the approver is asked to look closer instead.
 	Missing bool
-	// Applied reports that a repair round ran.
+	// Applied reports that at least one repair round ran.
 	Applied bool
+	// Rounds is how many repair rounds ran, capped at selfReviewMaxRounds. The
+	// PR body renders it so the approver knows how much of the budget was spent.
+	Rounds int
 	// Final is the last verdict: the first one unless a repair triggered a
 	// re-check, in which case it reports what is left.
 	Final reviewResult
@@ -1608,7 +1611,14 @@ func selfReviewNeedsFix(review reviewResult) bool {
 	return len(review.Findings) > 0 || reviewVerdict(review.Verdict) == "request_changes"
 }
 
-// runSelfReview runs the pre-PR self-check and at most one repair round. A
+// selfReviewMaxRounds caps the automatic repair rounds before a PR opens. It is
+// deliberately not tied to maxFixRounds: those rounds repair failing checks,
+// while these repair review findings, which often take more than one pass.
+const selfReviewMaxRounds = 3
+
+// runSelfReview runs the pre-PR self-check with up to selfReviewMaxRounds
+// repair rounds: each round applies the findings, reruns the checks and reviews
+// again, so only an exhausted budget or a failure leaves findings open. A
 // review that fails to produce review.json only sets Missing: the self-check is
 // a quality gate, not a task, so it must never keep the PR from being opened.
 func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome {
@@ -1620,25 +1630,25 @@ func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome
 		return out
 	}
 	out.Final = review
-	if !selfReviewNeedsFix(review) {
-		return out
+	for out.Rounds < selfReviewMaxRounds && selfReviewNeedsFix(out.Final) {
+		out.Applied = true
+		out.Rounds++
+		checks, checksOK, err := steps.repair(ctx, selfReviewInstructions(out.Final))
+		out.Checks, out.ChecksOK = checks, checksOK
+		if err != nil {
+			out.Err = err
+			return out
+		}
+		if !out.ChecksOK {
+			return out
+		}
+		final, ok := steps.review(ctx)
+		if !ok {
+			out.FinalOK = false
+			return out
+		}
+		out.Final = final
 	}
-	out.Applied = true
-	checks, checksOK, err := steps.repair(ctx, selfReviewInstructions(review))
-	out.Checks, out.ChecksOK = checks, checksOK
-	if err != nil {
-		out.Err = err
-		return out
-	}
-	if !out.ChecksOK {
-		return out
-	}
-	final, ok := steps.review(ctx)
-	if !ok {
-		out.FinalOK = false
-		return out
-	}
-	out.Final = final
 	return out
 }
 
@@ -1684,7 +1694,7 @@ func selfReviewMarkdown(app *AppContext, number int, out selfReviewOutcome) stri
 	case !out.FinalOK:
 		lines = append(lines, app.text(number, "implement.self_review.recheck_missing"))
 	case selfReviewNeedsFix(out.Final):
-		lines = append(lines, app.text(number, "implement.self_review.remaining"), "")
+		lines = append(lines, fmt.Sprintf(app.text(number, "implement.self_review.remaining_rounds"), out.Rounds), "")
 		findings := out.Final.Findings
 		if len(findings) > 10 {
 			findings = findings[:10]
@@ -1693,7 +1703,7 @@ func selfReviewMarkdown(app *AppContext, number int, out selfReviewOutcome) stri
 			lines = append(lines, bullets...)
 		}
 	default:
-		lines = append(lines, app.text(number, "implement.self_review.fixed"))
+		lines = append(lines, fmt.Sprintf(app.text(number, "implement.self_review.fixed_rounds"), out.Rounds))
 	}
 	if summary := strings.TrimSpace(out.Final.Summary); summary != "" {
 		lines = append(lines, "", summary)
@@ -1767,8 +1777,9 @@ func selfReviewAnswered(review reviewResult) bool {
 
 // repairSelfReview hands the findings back to the implement session, reruns the
 // local checks and commits the fix. Reusing that session keeps the plan and the
-// worktree context; a fresh agent would have to rediscover both.
-func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner, sessionID string, issue Issue, worktree, branch, runDir, instructions string) ([]CheckResult, bool, error) {
+// worktree context; a fresh agent would have to rediscover both. The round
+// number keeps each pass in its own log file instead of overwriting the last.
+func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner, sessionID string, issue Issue, worktree, branch, runDir string, round int, instructions string) ([]CheckResult, bool, error) {
 	number := issue.Number
 	prompt, err := renderPrompt("modify_pr", map[string]string{
 		"WORKTREE":     worktree,
@@ -1794,7 +1805,7 @@ func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner,
 		RunDir:    runDir,
 		Env:       app.Env(),
 		Timeout:   app.Cfg.ImplementTimeout,
-		LogFile:   filepath.Join(runDir, fmt.Sprintf("self-review-fix-%s.log", app.Repo.CodingAgent)),
+		LogFile:   filepath.Join(runDir, fmt.Sprintf("self-review-fix-%d-%s.log", round, app.Repo.CodingAgent)),
 		Log:       app.Log,
 	}); err != nil {
 		// A failed repair round is not fatal by itself: keep going and let the
@@ -1936,20 +1947,31 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 
 	// The last quality gate before the PR exists. The bot's own PRs are skipped
 	// by the automatic review (no concurrent push on the branch, no review of
-	// itself), so the branch is checked here instead, with one repair round.
+	// itself), so the branch is checked here instead, with up to
+	// selfReviewMaxRounds repair rounds.
 	note := selfReviewOutcome{}
 	if app.Repo.AutoReview && !issueCancelled(app, number) {
-		round := 0
+		round, fixRound := 0, 0
 		note = runSelfReview(ctx, selfReviewSteps{
 			review: func(ctx context.Context) (reviewResult, bool) {
 				round++
 				return runSelfReviewAgent(ctx, app, issue, worktree, branch, runDir, round)
 			},
 			repair: func(ctx context.Context, instructions string) ([]CheckResult, bool, error) {
-				return repairSelfReview(ctx, app, runner, sessionID, issue, worktree, branch, runDir, instructions)
+				fixRound++
+				// The PR does not exist yet, so the issue thread is the only
+				// place the owner can see that a round is running. Nothing is
+				// stored as a status comment: a 👍 here must not retry the task.
+				_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
+					fmt.Sprintf(app.text(number, "implement.self_review.repair.title"), fixRound, selfReviewMaxRounds),
+					"",
+					app.text(number, "implement.self_review.repair.hint"),
+				}, "\n"))
+				return repairSelfReview(ctx, app, runner, sessionID, issue, worktree, branch, runDir, fixRound, instructions)
 			},
 		})
-		app.Log.Info("self-review %s#%d: applied=%t missing=%t", app.Repo.FullName, number, note.Applied, note.Missing)
+		app.Log.Info("self-review %s#%d: rounds=%d/%d applied=%t missing=%t",
+			app.Repo.FullName, number, note.Rounds, selfReviewMaxRounds, note.Applied, note.Missing)
 		if note.Err != nil {
 			blockIssue(ctx, app, number, fmt.Errorf("self-review repair: %w", note.Err))
 			return
