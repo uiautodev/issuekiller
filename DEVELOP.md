@@ -515,7 +515,16 @@ verdict and the deterministic scan are merged by taking the stricter level,
 then a GitHub review (`POST /pulls/{n}/reviews`) is posted with up to 10 inline
 comments. Findings that point at a file or line outside the diff cannot be
 attached inline (GitHub answers 422 “Path could not be resolved”), so they are
-listed in the review body instead. A malicious result adds the
+listed in the review body instead. A `request_changes` verdict is submitted as
+GitHub's native **Request changes** (`REQUEST_CHANGES`) unless the PR is the
+bot's own, which GitHub refuses; `approve` and `comment` stay a `COMMENT` so the
+bot never approves on the maintainer's behalf. A `REQUEST_CHANGES` GitHub
+rejects for another reason (a repository rule, a missing permission) is retried
+once as `COMMENT`, so a review that cannot gate the PR is still posted. When a
+later review no longer requests changes, the bot dismisses its own
+`CHANGES_REQUESTED` reviews (`PUT /pulls/{n}/reviews/{id}/dismissals`,
+`review.dismissed`); another reviewer's block is never touched and a dismissal
+failure is only a WARN. A malicious result adds the
 `agent:security-risk` label, stores `SecurityRisk`/`SecurityReasons`, sets
 `reviewflagged`, posts a separate alert and skips the “Review 已提交” 👍 prompt.
 Anything else posts that prompt and stores its id plus the review id in the
@@ -529,7 +538,11 @@ removed afterwards.
 into a branch worktree, resolve conflicts with `conflict_fix.md` (merge the base,
 agent resolves, checks run, push to the head repo), wait for GitHub checks and
 squash-merge. Uses `conflictTarget` so the same resolution code works for issue
-worktrees (push to the base repo) and fork PRs (push to the fork).
+worktrees (push to the base repo) and fork PRs (push to the fork). Right before
+`mergePR` (`ListReviews` + `MergePR`) it dismisses the bot's own outstanding
+`CHANGES_REQUESTED` review: `@bot merge` and the 👍 fix path can land a PR
+without a fresh review, so the merge is the last place that clears a block left
+on an earlier head.
 
 **Modify PR** (`doModifyPR`) — applies an approver's instruction to a PR the
 daemon does not own. It fetches the PR head into a branch worktree, runs the
@@ -1082,7 +1095,7 @@ keeps tests quiet. Notable coverage:
 | `git_test.go` | push to a differently named remote ref, git environment follows token rotation, git-first 401 rotates and retries once (including the initial clone), non-auth failures do not, worktree branch sync fast-forwards or reports divergence |
 | `conflict_test.go` | conflict detection, merge-API error classification, `conflictedFiles` on a real repo |
 | `cirepair_test.go` | worktree-ahead detection used to publish a stranded repair commit, including fetch and merge-base failures instead of “not ahead” |
-| `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout or stall kill (with the interrupted note), clearing the stale file before a run, inline filtering, fallback body, review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
+| `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout or stall kill (with the interrupted note), clearing the stale file before a run, inline filtering, fallback body, review API payload, the verdict-to-event mapping (`REQUEST_CHANGES` for request changes on someone else's PR, `COMMENT` otherwise), the `COMMENT` fallback when GitHub rejects `REQUEST_CHANGES`, dismissing only the bot's own `CHANGES_REQUESTED` reviews, the merge path dismissing before `MergePR`, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
 | `security_test.go` | the deterministic diff scan (credential/state reads, `curl \| sh`, install hooks, workflow permissions, prompt files, deleted `AGENTS.md`), no false positive on a routine refactor or documentation/prose, model/scan severity merge, the static review, the banner in the review body, and the refusal of a flagged PR in `enqueueReviewFix`, `mergeReviewedPR` and `doMergePR` |
 | `modifypr_test.go` | which PR heads can be pushed (same repo, fork with allow-edits-by-maintainers) |
 | `comment_edit_test.go` | edited comments are reprocessed, plain repeats stay deduped |

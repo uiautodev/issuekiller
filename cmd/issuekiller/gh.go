@@ -529,6 +529,16 @@ func (g *GH) ListReviews(ctx context.Context, fullName string, prNumber int) ([]
 	return reviews, err
 }
 
+// DismissReview withdraws a changes-requested review. GitHub keeps the block
+// until the author or a writer dismisses it, and only a review still in
+// CHANGES_REQUESTED accepts the call: callers list the reviews first and treat
+// a failure as a warning.
+func (g *GH) DismissReview(ctx context.Context, fullName string, prNumber int, reviewID int64, message string) error {
+	return g.do(ctx, http.MethodPut,
+		fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d/dismissals", fullName, prNumber, reviewID),
+		map[string]string{"message": message}, nil)
+}
+
 func (g *GH) ReactReviewComment(ctx context.Context, fullName string, commentID int64, content string) error {
 	return g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/comments/%d/reactions", fullName, commentID), map[string]string{"content": content}, nil)
 }

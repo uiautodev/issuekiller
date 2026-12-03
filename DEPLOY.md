@@ -322,6 +322,15 @@ kills the agent after `review.json` was written, that review is still posted
 was interrupted) instead of a failure comment; a missing or half-written result
 still fails and is retried by a new push or a manual command.
 
+A review whose verdict is `request_changes` is submitted as GitHub's native
+**Request changes**, so a PR the bot wants fixed is actually blocked instead of
+only carrying a badge; `approve` and `comment` stay ordinary comments because
+the bot does not approve on a maintainer's behalf. Once a later review no longer
+requests changes — or the PR is merged by `@agent merge` or the 👍 fix path —
+the bot dismisses its own earlier request-changes review; another reviewer's
+request changes is left alone. If GitHub refuses the dismissal (missing write
+permission, for example) the daemon logs a warning and merges as before.
+
 The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to

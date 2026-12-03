@@ -859,7 +859,7 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 	inline, rest := inlineReviewComments(review.Findings, allowed)
 	var posted Review
 	if len(inline) > 0 {
-		if created, err := app.GH.CreatePRReview(ctx, app.Repo.FullName, number, pr.Head.SHA, body+findingsFallback(app, number, rest), "COMMENT", inline); err == nil {
+		if created, err := submitReview(ctx, app, pr, review.Verdict, body+findingsFallback(app, number, rest), inline); err == nil {
 			posted = created
 			app.Log.Info("review posted for %s#%d with %d inline comments", app.Repo.FullName, number, len(inline))
 		} else {
@@ -867,13 +867,19 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		}
 	}
 	if posted.ID == 0 {
-		created, err := app.GH.CreatePRReview(ctx, app.Repo.FullName, number, pr.Head.SHA, body+findingsFallback(app, number, review.Findings), "COMMENT", nil)
+		created, err := submitReview(ctx, app, pr, review.Verdict, body+findingsFallback(app, number, review.Findings), nil)
 		if err != nil {
 			postReviewFailure(ctx, app, number, fmt.Errorf("post review: %w", err))
 			return
 		}
 		posted = created
 		app.Log.Info("review posted for %s#%d", app.Repo.FullName, number)
+	}
+	if reviewVerdict(review.Verdict) != "request_changes" {
+		// The new verdict supersedes an earlier block from the bot, but a
+		// COMMENT review does not clear it on GitHub; withdraw the old one so
+		// the PR is not left in "changes requested" after a clean re-review.
+		dismissStaleChangesRequested(ctx, app, number)
 	}
 
 	if normalizeRisk(security.Risk) == riskMalicious {
@@ -1079,6 +1085,66 @@ func reviewVerdict(raw string) string {
 		return "request_changes"
 	}
 	return "comment"
+}
+
+// reviewEvent picks the GitHub review event for a verdict. Only a real
+// request_changes becomes GitHub's native "Request changes": approving on the
+// maintainer's behalf would bypass their review, so approve stays a COMMENT.
+// GitHub also rejects a changes-requested review on one's own PR, which is
+// exactly what the bot's own PRs are.
+func reviewEvent(app *AppContext, pr PullRequest, verdict string) string {
+	if reviewVerdict(verdict) == "request_changes" && !strings.EqualFold(pr.User.Login, app.AgentLogin) {
+		return "REQUEST_CHANGES"
+	}
+	return "COMMENT"
+}
+
+// submitReview posts the review with the event its verdict calls for. A
+// REQUEST_CHANGES GitHub refuses (missing write access, the bot reviewing its
+// own PR, a repository rule) is retried once as COMMENT: the findings must
+// still be readable even when the block cannot be recorded, and failing the
+// whole review over the event would throw the agent's work away.
+func submitReview(ctx context.Context, app *AppContext, pr PullRequest, verdict, body string, inline []PRReviewComment) (Review, error) {
+	event := reviewEvent(app, pr, verdict)
+	review, err := app.GH.CreatePRReview(ctx, app.Repo.FullName, pr.Number, pr.Head.SHA, body, event, inline)
+	if err != nil && event == "REQUEST_CHANGES" {
+		app.Log.Warn("request-changes review for %s#%d rejected (%v); posting it as a comment", app.Repo.FullName, pr.Number, err)
+		review, err = app.GH.CreatePRReview(ctx, app.Repo.FullName, pr.Number, pr.Head.SHA, body, "COMMENT", inline)
+	}
+	return review, err
+}
+
+// dismissStaleChangesRequested withdraws the bot's own changes-requested
+// reviews. Only the bot's are touched: another reviewer's block stays until
+// they dismiss it or push access clears it, and a dismissal failure (no write
+// access, a review GitHub already dismissed) is a warning, not a failure —
+// the review itself was posted successfully.
+func dismissStaleChangesRequested(ctx context.Context, app *AppContext, number int) {
+	reviews, err := app.GH.ListReviews(ctx, app.Repo.FullName, number)
+	if err != nil {
+		app.Log.Warn("review %s#%d: list reviews to dismiss: %v", app.Repo.FullName, number, err)
+		return
+	}
+	message := app.text(number, "review.dismissed")
+	for _, review := range reviews {
+		if !strings.EqualFold(review.User.Login, app.AgentLogin) || !strings.EqualFold(review.State, "CHANGES_REQUESTED") {
+			continue
+		}
+		if err := app.GH.DismissReview(ctx, app.Repo.FullName, number, review.ID, message); err != nil {
+			app.Log.Warn("review %s#%d: dismiss review %d: %v", app.Repo.FullName, number, review.ID, err)
+			continue
+		}
+		app.Log.Info("review %s#%d: dismissed stale changes-requested review %d", app.Repo.FullName, number, review.ID)
+	}
+}
+
+// mergePR clears the bot's own outstanding changes-requested review and then
+// merges. `@bot merge` and the 👍 fix path can land a PR without a fresh
+// review, so the merge is the last place that can withdraw a block the bot
+// left on an earlier head.
+func mergePR(ctx context.Context, app *AppContext, pr PullRequest) (mergeResult, error) {
+	dismissStaleChangesRequested(ctx, app, pr.Number)
+	return app.GH.MergePR(ctx, app.Repo.FullName, pr.Number)
 }
 
 func renderReviewBody(app *AppContext, number int, review reviewResult) string {
@@ -1512,7 +1578,7 @@ func doMergePR(ctx context.Context, app *AppContext, trigger Trigger, pr PullReq
 					app.text(number, "ci.blocked.body"), verdict.Note, app.text(number, "ci.blocked.hint")))
 			return
 		}
-		merged, mergeErr := app.GH.MergePR(ctx, app.Repo.FullName, number)
+		merged, mergeErr := mergePR(ctx, app, pr)
 		if mergeErr == nil && merged.Merged {
 			if strings.EqualFold(pr.Head.Repo.FullName, app.Repo.FullName) {
 				_ = app.GH.DeleteBranch(ctx, app.Repo.FullName, pr.Head.Ref)

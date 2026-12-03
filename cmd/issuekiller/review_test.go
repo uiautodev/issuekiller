@@ -272,6 +272,141 @@ func TestCreatePRReview(t *testing.T) {
 	}
 }
 
+// TestReviewEvent covers the verdict-to-event mapping: only a real request for
+// changes blocks the PR, and never the bot's own PR (GitHub refuses it).
+func TestReviewEvent(t *testing.T) {
+	app := &AppContext{AgentLogin: "bot"}
+	human := PullRequest{User: User{Login: "human"}}
+	self := PullRequest{User: User{Login: "BOT"}}
+	for _, tc := range []struct {
+		name    string
+		pr      PullRequest
+		verdict string
+		want    string
+	}{
+		{"request changes", human, "request_changes", "REQUEST_CHANGES"},
+		{"wordy request changes", human, "request changes", "REQUEST_CHANGES"},
+		{"approve stays a comment", human, "approve", "COMMENT"},
+		{"comment", human, "comment", "COMMENT"},
+		{"empty falls back to comment", human, "", "COMMENT"},
+		{"own PR cannot request changes", self, "request_changes", "COMMENT"},
+	} {
+		if got := reviewEvent(app, tc.pr, tc.verdict); got != tc.want {
+			t.Fatalf("%s: %q -> %q, want %q", tc.name, tc.verdict, got, tc.want)
+		}
+	}
+}
+
+// A REQUEST_CHANGES GitHub refuses must not lose the review: the same payload
+// is retried once as COMMENT, so the findings still reach the PR.
+func TestSubmitReviewFallsBackToComment(t *testing.T) {
+	var events []string
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/reviews") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload struct {
+			Event string `json:"event"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		events = append(events, payload.Event)
+		if payload.Event == "REQUEST_CHANGES" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"Review cannot request changes"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 11, "state": "COMMENTED"})
+	})
+	app := &AppContext{Repo: RepoConfig{FullName: "acme/app"}, GH: gh, Log: NewSilentLogger(), AgentLogin: "bot"}
+	review, err := submitReview(context.Background(), app, PullRequest{Number: 5, User: User{Login: "human"}}, "request_changes", "body", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.ID != 11 {
+		t.Fatalf("review = %+v, want the COMMENT retry's id", review)
+	}
+	if strings.Join(events, ",") != "REQUEST_CHANGES,COMMENT" {
+		t.Fatalf("events = %v, want a single COMMENT retry", events)
+	}
+}
+
+// Only the bot's own changes-requested reviews are withdrawn: another
+// reviewer's block is theirs to clear.
+func TestDismissStaleChangesRequested(t *testing.T) {
+	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/5/reviews"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 3, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "bot"}},
+				{"id": 4, "state": "COMMENTED", "user": map[string]string{"login": "bot"}},
+				{"id": 5, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "human"}},
+				{"id": 6, "state": "APPROVED", "user": map[string]string{"login": "bot"}},
+				{"id": 7, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "other-bot"}},
+			})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/dismissals"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 3, "state": "DISMISSED"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	app := &AppContext{Repo: RepoConfig{FullName: "acme/app"}, GH: gh, Log: NewSilentLogger(), AgentLogin: "bot"}
+	dismissStaleChangesRequested(context.Background(), app, 5)
+
+	var dismissed []apiCall
+	for _, call := range calls.snapshot() {
+		if call.method == http.MethodPut {
+			dismissed = append(dismissed, call)
+		}
+	}
+	if len(dismissed) != 1 || dismissed[0].path != "/repos/acme/app/pulls/5/reviews/3/dismissals" {
+		t.Fatalf("dismissals = %+v, want only the bot's review 3", dismissed)
+	}
+	var payload struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(dismissed[0].body), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Message != app.text(5, "review.dismissed") {
+		t.Fatalf("dismissal message = %q", payload.Message)
+	}
+}
+
+// The merge path is the last chance to clear a stale block: `@bot merge` and
+// the 👍 fix path can land a PR without a fresh review.
+func TestMergePRDismissesStaleReviewFirst(t *testing.T) {
+	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/5/reviews"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 3, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "bot"}},
+			})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/dismissals"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/pulls/5/merge"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"merged": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	app := &AppContext{Repo: RepoConfig{FullName: "acme/app"}, GH: gh, Log: NewSilentLogger(), AgentLogin: "bot"}
+	merged, err := mergePR(context.Background(), app, PullRequest{Number: 5})
+	if err != nil || !merged.Merged {
+		t.Fatalf("merge = %+v, err = %v", merged, err)
+	}
+	var order []string
+	for _, call := range calls.snapshot() {
+		if call.method == http.MethodPut {
+			order = append(order, call.path)
+		}
+	}
+	if len(order) != 2 || order[0] != "/repos/acme/app/pulls/5/reviews/3/dismissals" ||
+		order[1] != "/repos/acme/app/pulls/5/merge" {
+		t.Fatalf("calls = %v, want the dismissal before the merge", order)
+	}
+}
+
 // autoReviewPR builds a pull request for the auto-review tests.
 func autoReviewPR(number int, sha string, draft bool, author string) PullRequest {
 	pr := PullRequest{Number: number, State: "open", Draft: draft, User: User{Login: author}}

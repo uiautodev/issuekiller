@@ -231,7 +231,10 @@ state on the PR itself. A repo that only wants the manual
 command sets `"autoReview": false`; a failed review is retried by a new push or
 `@agent review`, not by the poller. Reviews appear on the dashboard as their own
 tasks (reviewing / reviewed / failed) with the PR title and link, next to the
-issue tasks; finished reviews follow the hide-finished toggle.
+issue tasks; finished reviews follow the hide-finished toggle. A review that
+asks for changes is posted as GitHub's native **Request changes** and blocks the
+PR; a later review that no longer blocks — or the merge itself — dismisses the
+bot's own request, while another reviewer's request changes is left alone.
 
 Every review also runs a deterministic security scan on the diff before the
 agent starts. A clean PR keeps the normal review and the project's tests. A diff

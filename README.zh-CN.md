@@ -190,7 +190,9 @@ go build -o bin/issuekiller ./cmd/issuekiller
 的仓库把 `"autoReview": false` 写进该仓库的配置。某个 head 的 review 失败后不会由
 轮询自动重试，新的 push 或 `@agent review` 才会再跑一次。review 会作为独立任务
 显示在看板上（审查中 / 已审查 / 审查失败），带 PR 标题和链接，与 issue 任务并列；
-已结束的 review 跟随「隐藏已结束」开关。
+已结束的 review 跟随「隐藏已结束」开关。review 要求修改时会以 GitHub 原生的
+**Request changes** 提交，PR 会真的被挡住；之后的 review 不再要求修改、或 PR 被
+合并时，bot 会撤销自己那条 request changes，其他人提的 request changes 不受影响。
 
 每次 review 都会在 agent 启动前对 diff 做一遍确定性安全扫描。干净的 PR 照常
 review、照常跑项目测试；命中规则的 diff 完全不会被执行，review 直接用静态结论

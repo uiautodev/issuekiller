@@ -87,6 +87,10 @@ Write `{{RUN_DIR}}/review.json` (valid JSON, no markdown fence):
 ```
 
 - `verdict` is one of `approve`, `comment`, `request_changes`.
+  `request_changes` is submitted as GitHub's native **Request changes** and
+  blocks the PR until it is fixed and reviewed again, so use it only for a
+  problem that must be dealt with before merging. It is reserved for the
+  blocking case: style nits and suggestions belong in `comment`.
 - `security.risk` is one of `none`, `suspicious`, `malicious`, judged
   independently of `verdict`: a PR can look correct and still be dangerous.
   Use `suspicious` for a serious concern that needs a human, `malicious` for
