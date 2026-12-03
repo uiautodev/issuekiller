@@ -879,7 +879,7 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		// The new verdict supersedes an earlier block from the bot, but a
 		// COMMENT review does not clear it on GitHub; withdraw the old one so
 		// the PR is not left in "changes requested" after a clean re-review.
-		dismissStaleChangesRequested(ctx, app, number)
+		_ = dismissStaleChangesRequested(ctx, app, number, "review.dismissed")
 	}
 
 	if normalizeRisk(security.Risk) == riskMalicious {
@@ -1115,36 +1115,50 @@ func submitReview(ctx context.Context, app *AppContext, pr PullRequest, verdict,
 }
 
 // dismissStaleChangesRequested withdraws the bot's own changes-requested
-// reviews. Only the bot's are touched: another reviewer's block stays until
-// they dismiss it or push access clears it, and a dismissal failure (no write
-// access, a review GitHub already dismissed) is a warning, not a failure —
-// the review itself was posted successfully.
-func dismissStaleChangesRequested(ctx context.Context, app *AppContext, number int) {
+// reviews, using messageKey for the dismissal note (a re-review and a merge
+// leave the block for different reasons). Only the bot's are touched: another
+// reviewer's block stays until they dismiss it or push access clears it. A
+// dismissal failure is a warning, not a failure — the review that triggered
+// the call was already posted — but the first error is returned so the merge
+// path can explain a merge GitHub refuses because the block is still there.
+func dismissStaleChangesRequested(ctx context.Context, app *AppContext, number int, messageKey string) error {
 	reviews, err := app.GH.ListReviews(ctx, app.Repo.FullName, number)
 	if err != nil {
 		app.Log.Warn("review %s#%d: list reviews to dismiss: %v", app.Repo.FullName, number, err)
-		return
+		return err
 	}
-	message := app.text(number, "review.dismissed")
+	message := app.text(number, messageKey)
+	var firstErr error
 	for _, review := range reviews {
 		if !strings.EqualFold(review.User.Login, app.AgentLogin) || !strings.EqualFold(review.State, "CHANGES_REQUESTED") {
 			continue
 		}
 		if err := app.GH.DismissReview(ctx, app.Repo.FullName, number, review.ID, message); err != nil {
 			app.Log.Warn("review %s#%d: dismiss review %d: %v", app.Repo.FullName, number, review.ID, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		app.Log.Info("review %s#%d: dismissed stale changes-requested review %d", app.Repo.FullName, number, review.ID)
 	}
+	return firstErr
 }
 
 // mergePR clears the bot's own outstanding changes-requested review and then
 // merges. `@bot merge` and the 👍 fix path can land a PR without a fresh
 // review, so the merge is the last place that can withdraw a block the bot
-// left on an earlier head.
+// left on an earlier head. When the dismissal fails and the merge is refused,
+// the returned error carries both causes: the failure comment must say the PR
+// is still blocked by the bot and needs a manual dismissal, not leave the
+// maintainer to guess from a generic "not mergeable".
 func mergePR(ctx context.Context, app *AppContext, pr PullRequest) (mergeResult, error) {
-	dismissStaleChangesRequested(ctx, app, pr.Number)
-	return app.GH.MergePR(ctx, app.Repo.FullName, pr.Number)
+	dismissErr := dismissStaleChangesRequested(ctx, app, pr.Number, "review.dismissed_merge")
+	merged, err := app.GH.MergePR(ctx, app.Repo.FullName, pr.Number)
+	if err != nil && dismissErr != nil {
+		return merged, fmt.Errorf("%w (the bot's changes-requested review could not be dismissed: %v)", err, dismissErr)
+	}
+	return merged, err
 }
 
 func renderReviewBody(app *AppContext, number int, review reviewResult) string {

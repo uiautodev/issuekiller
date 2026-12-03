@@ -523,10 +523,25 @@ func (g *GH) CreatePRReview(ctx context.Context, fullName string, number int, co
 	return review, err
 }
 
+// ListReviews returns every review of a pull request. GitHub pages this list
+// oldest-first, so a single page hides the recent block on a long-lived PR; the
+// dismissal path must see the latest CHANGES_REQUESTED or a clean re-review
+// leaves the PR stuck. Five pages is far beyond any real PR and keeps a
+// pathological one from looping forever.
 func (g *GH) ListReviews(ctx context.Context, fullName string, prNumber int) ([]Review, error) {
-	var reviews []Review
-	err := g.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", fullName, prNumber), nil, &reviews)
-	return reviews, err
+	var all []Review
+	for page := 1; page <= 5; page++ {
+		var reviews []Review
+		path := fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100&page=%d", fullName, prNumber, page)
+		if err := g.do(ctx, http.MethodGet, path, nil, &reviews); err != nil {
+			return nil, err
+		}
+		all = append(all, reviews...)
+		if len(reviews) < 100 {
+			break
+		}
+	}
+	return all, nil
 }
 
 // DismissReview withdraws a changes-requested review. GitHub keeps the block

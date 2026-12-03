@@ -328,8 +328,11 @@ only carrying a badge; `approve` and `comment` stay ordinary comments because
 the bot does not approve on a maintainer's behalf. Once a later review no longer
 requests changes — or the PR is merged by `@agent merge` or the 👍 fix path —
 the bot dismisses its own earlier request-changes review; another reviewer's
-request changes is left alone. If GitHub refuses the dismissal (missing write
-permission, for example) the daemon logs a warning and merges as before.
+request changes is left alone. If GitHub refuses the dismissal (a missing write
+permission, or a branch-protection rule that restricts who may dismiss
+reviews), the block stays and the merge is refused: the daemon logs a warning
+and names that cause in the merge failure comment, so a maintainer has to
+dismiss the bot's review by hand before merging.
 
 The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs

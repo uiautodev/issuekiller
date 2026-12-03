@@ -332,11 +332,23 @@ func TestSubmitReviewFallsBackToComment(t *testing.T) {
 }
 
 // Only the bot's own changes-requested reviews are withdrawn: another
-// reviewer's block is theirs to clear.
+// reviewer's block is theirs to clear. GitHub pages this list oldest-first, so
+// the test puts the block on the second page: a single-page read would leave a
+// long-lived PR blocked after a clean re-review.
 func TestDismissStaleChangesRequested(t *testing.T) {
 	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/5/reviews"):
+			if r.URL.Query().Get("page") == "1" {
+				old := make([]map[string]any, 0, 100)
+				for i := 0; i < 100; i++ {
+					old = append(old, map[string]any{
+						"id": 1000 + i, "state": "COMMENTED", "user": map[string]string{"login": "bot"},
+					})
+				}
+				_ = json.NewEncoder(w).Encode(old)
+				return
+			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 3, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "bot"}},
 				{"id": 4, "state": "COMMENTED", "user": map[string]string{"login": "bot"}},
@@ -351,13 +363,22 @@ func TestDismissStaleChangesRequested(t *testing.T) {
 		}
 	})
 	app := &AppContext{Repo: RepoConfig{FullName: "acme/app"}, GH: gh, Log: NewSilentLogger(), AgentLogin: "bot"}
-	dismissStaleChangesRequested(context.Background(), app, 5)
+	if err := dismissStaleChangesRequested(context.Background(), app, 5, "review.dismissed"); err != nil {
+		t.Fatalf("dismissal error = %v", err)
+	}
 
 	var dismissed []apiCall
+	pages := 0
 	for _, call := range calls.snapshot() {
+		if call.method == http.MethodGet && strings.HasPrefix(call.path, "/repos/acme/app/pulls/5/reviews") {
+			pages++
+		}
 		if call.method == http.MethodPut {
 			dismissed = append(dismissed, call)
 		}
+	}
+	if pages != 2 {
+		t.Fatalf("review pages fetched = %d, want 2", pages)
 	}
 	if len(dismissed) != 1 || dismissed[0].path != "/repos/acme/app/pulls/5/reviews/3/dismissals" {
 		t.Fatalf("dismissals = %+v, want only the bot's review 3", dismissed)
@@ -374,7 +395,8 @@ func TestDismissStaleChangesRequested(t *testing.T) {
 }
 
 // The merge path is the last chance to clear a stale block: `@bot merge` and
-// the 👍 fix path can land a PR without a fresh review.
+// the 👍 fix path can land a PR without a fresh review, so the dismissal note
+// must not claim a later review cleared it.
 func TestMergePRDismissesStaleReviewFirst(t *testing.T) {
 	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -396,7 +418,17 @@ func TestMergePRDismissesStaleReviewFirst(t *testing.T) {
 		t.Fatalf("merge = %+v, err = %v", merged, err)
 	}
 	var order []string
+	var message string
 	for _, call := range calls.snapshot() {
+		if call.method == http.MethodPut && strings.HasSuffix(call.path, "/dismissals") {
+			var payload struct {
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal([]byte(call.body), &payload); err != nil {
+				t.Fatal(err)
+			}
+			message = payload.Message
+		}
 		if call.method == http.MethodPut {
 			order = append(order, call.path)
 		}
@@ -404,6 +436,36 @@ func TestMergePRDismissesStaleReviewFirst(t *testing.T) {
 	if len(order) != 2 || order[0] != "/repos/acme/app/pulls/5/reviews/3/dismissals" ||
 		order[1] != "/repos/acme/app/pulls/5/merge" {
 		t.Fatalf("calls = %v, want the dismissal before the merge", order)
+	}
+	if message != app.text(5, "review.dismissed_merge") {
+		t.Fatalf("merge dismissal message = %q, want the merge wording", message)
+	}
+}
+
+// A dismissed review GitHub refuses must be visible in the merge failure: a
+// maintainer who reads only the PR would otherwise see a generic "not
+// mergeable" and never learn the bot's block is still holding it.
+func TestMergePRReportsUndismissedBlock(t *testing.T) {
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/5/reviews"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 3, "state": "CHANGES_REQUESTED", "user": map[string]string{"login": "bot"}},
+			})
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/dismissals"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Must have write access"}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/pulls/5/merge"):
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"message":"Pull request is not mergeable"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	app := &AppContext{Repo: RepoConfig{FullName: "acme/app"}, GH: gh, Log: NewSilentLogger(), AgentLogin: "bot"}
+	if _, err := mergePR(context.Background(), app, PullRequest{Number: 5}); err == nil ||
+		!strings.Contains(err.Error(), "could not be dismissed") {
+		t.Fatalf("merge error = %v, want the undismissed block called out", err)
 	}
 }
 
