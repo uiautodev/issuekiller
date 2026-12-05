@@ -160,16 +160,22 @@ func TestWebSnapshotCountsTasksWaitingForUser(t *testing.T) {
 			}
 		})
 	}
+	// A reviewed PR waits for the 👍 that fixes and merges it, so its row counts
+	// as waiting instead of disappearing with the finished work.
+	store.SetPRMeta("o/r", 9, &IssueMeta{Title: "reviewed", URL: "https://example.com/pull/9"})
+	store.SetReviewPhase("o/r", 9, "reviewed")
+	store.SetPRMeta("o/r", 10, &IssueMeta{Title: "failed review", URL: "https://example.com/pull/10"})
+	store.SetReviewPhase("o/r", 10, "reviewfailed")
 
 	cfg := &Config{File: "config.json", PlanParallel: 5, ImplementParallel: 1, Repos: []RepoConfig{{FullName: "o/r", CodingAgent: "opencode"}}}
 	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1}, map[string]*AppContext{"o/r": {}}, "bot", store, NewSilentLogger())
 	web := &webServer{cfg: cfg, router: router, store: store, log: NewSilentLogger()}
 
 	snapshot := web.snapshot()
-	if snapshot.Waiting != 3 {
-		t.Fatalf("waiting = %d, want 3 (awaiting_approval, blocked, pr_open)", snapshot.Waiting)
+	if snapshot.Waiting != 4 {
+		t.Fatalf("waiting = %d, want 4 (awaiting_approval, blocked, pr_open, reviewed)", snapshot.Waiting)
 	}
-	for _, phase := range []string{"planning", "done"} {
+	for _, phase := range []string{"planning", "done", "reviewfailed"} {
 		if phaseNeedsUser(phase) {
 			t.Fatalf("%s must not count as waiting", phase)
 		}

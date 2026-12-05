@@ -648,11 +648,13 @@ func (w *webServer) snapshot() webSnapshot {
 }
 
 // phaseNeedsUser reports whether a task is waiting for the approver: a plan to
-// approve, a merge/feedback decision, a blocked task to unblock, or a PR the
-// security scan flagged.
+// approve, a merge/feedback decision, a blocked task to unblock, a reviewed PR
+// whose 👍 or merge is still outstanding, or a PR the security scan flagged.
+// A successful review is not history: the prompt asks the approver for a 👍,
+// and the row is what keeps that decision in front of them.
 func phaseNeedsUser(phase string) bool {
 	switch phase {
-	case "awaiting_approval", "pr_open", "blocked", "reviewflagged":
+	case "awaiting_approval", "pr_open", "blocked", "reviewed", "reviewflagged":
 		return true
 	}
 	return false
@@ -669,10 +671,11 @@ func sortTasks(tasks []webTask) {
 			return 2
 		case task.Phase == "blocked", task.Phase == "reviewflagged":
 			return 3
-		case task.Phase == "pr_open":
+		case task.Phase == "pr_open", task.Phase == "reviewed":
+			// A reviewed PR waits for the same merge decision as an open one.
 			return 4
 		case task.Phase == "done" || task.Phase == "cancelled" ||
-			task.Phase == "reviewed" || task.Phase == "reviewfailed":
+			task.Phase == "reviewfailed":
 			return 9
 		default:
 			return 5

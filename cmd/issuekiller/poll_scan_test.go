@@ -363,3 +363,101 @@ func TestPollOnceAutoReviewDisabled(t *testing.T) {
 		t.Fatal("a disabled repo must not enqueue a review")
 	}
 }
+
+// A reviewed PR waits for the approver on the board, so its row must disappear
+// with the PR. Otherwise a merge done on GitHub leaves a "needs me" row that no
+// command can ever settle.
+func TestPollOnceDropsAReviewRowForAClosedPR(t *testing.T) {
+	gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 5, "state": "closed", "pull_request": map[string]any{}},
+			})
+		default:
+			_, _ = w.Write([]byte("[]"))
+		}
+	})
+	store := newTestStore(t)
+	store.SetPRMeta("acme/app", 5, &IssueMeta{Title: "fix it", URL: "https://example.com/pull/5"})
+	store.SetReviewPhase("acme/app", 5, "reviewed")
+	app := &AppContext{
+		Repo:       RepoConfig{FullName: "acme/app", Name: "app", AutoReview: true, Approvers: []string{"owner"}},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app}, "bot", store, NewSilentLogger())
+
+	router.PollOnce(context.Background(), "acme/app")
+
+	state := store.Issue("acme/app", 5)
+	if state.ReviewPhase != "" || state.ReviewCommentID != 0 || state.ReviewID != 0 {
+		t.Fatalf("closed PR kept its review row: %+v", state)
+	}
+	if reviewJobRunning(router.Snapshot()) {
+		t.Fatal("a closed PR must not be queued for review")
+	}
+	for _, call := range calls.snapshot() {
+		if call.method == http.MethodGet && call.path == "/repos/acme/app/pulls/5" {
+			t.Fatalf("a closed PR was re-read: %+v", call)
+		}
+	}
+}
+
+// A row recorded before the PR was merged or closed is only reconciled by the
+// startup scan: the poll window does not cover it, and nobody will ever send a
+// command for it.
+func TestStartupScanDropsAReviewRowForAClosedPR(t *testing.T) {
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues" && r.URL.Query().Get("state") == "open":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 5, "state": "closed", "pull_request": map[string]any{}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/6":
+			_, _ = w.Write([]byte(`{"number":6,"state":"open"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/7":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		default:
+			_, _ = w.Write([]byte("[]"))
+		}
+	})
+	store := newTestStore(t)
+	store.SetPRMeta("acme/app", 5, &IssueMeta{Title: "merged", URL: "https://example.com/pull/5"})
+	store.SetReviewPhase("acme/app", 5, "reviewed")
+	// A PR the closed listing does not mention keeps its row: the scan works
+	// from that one listing instead of a request per tracked row.
+	store.SetPRMeta("acme/app", 6, &IssueMeta{Title: "still open", URL: "https://example.com/pull/6"})
+	store.SetReviewPhase("acme/app", 6, "reviewed")
+	// GitHub hides a removed PR (a spam pull request answers 404 for its
+	// issue), so the listing never mentions it and only the read settles it.
+	store.SetPRMeta("acme/app", 7, &IssueMeta{Title: "gone", URL: "https://example.com/pull/7"})
+	store.SetReviewPhase("acme/app", 7, "reviewed")
+	app := &AppContext{
+		Repo:       RepoConfig{FullName: "acme/app", Name: "app", Approvers: []string{"owner"}},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app}, "bot", store, NewSilentLogger())
+
+	router.StartupScan(context.Background())
+
+	if state := store.Issue("acme/app", 5); state.ReviewPhase != "" {
+		t.Fatalf("startup scan kept a closed PR's review row: %+v", state)
+	}
+	if state := store.Issue("acme/app", 6); state.ReviewPhase != "reviewed" {
+		t.Fatalf("startup scan dropped a live review row: %+v", state)
+	}
+	if state := store.Issue("acme/app", 7); state.ReviewPhase != "" {
+		t.Fatalf("startup scan kept a review row whose PR is gone: %+v", state)
+	}
+}

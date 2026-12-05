@@ -7,7 +7,9 @@ export interface PhaseMeta {
 }
 
 // Mirrors phaseNeedsUser in web.go: the ball is in the approver's court.
-export const WAIT_PHASES = ['awaiting_approval', 'pr_open', 'blocked', 'reviewflagged'];
+// `reviewed` belongs here because a posted review asks for a 👍 that fixes and
+// merges the PR; the daemon drops the row once the PR leaves open.
+export const WAIT_PHASES = ['awaiting_approval', 'pr_open', 'reviewed', 'blocked', 'reviewflagged'];
 
 export function needsMe(phase: string): boolean {
 	return WAIT_PHASES.includes(phase);
@@ -28,7 +30,7 @@ export const PHASES: Record<string, PhaseMeta> = {
 	// The rail has no review stage, so a running review sits at the PR/checks
 	// step and a finished one fills it.
 	reviewing: { key: 'phase.reviewing', cls: 'working', step: 5 },
-	reviewed: { key: 'phase.reviewed', cls: 'done', step: 6 },
+	reviewed: { key: 'phase.reviewed', cls: 'waiting', step: 6 },
 	reviewfailed: { key: 'phase.reviewFailed', cls: 'blocked', step: 5 },
 	// The security scan stopped the flow: the row stays in the active list
 	// until a maintainer clears the label and re-reviews the PR.
@@ -39,8 +41,9 @@ export function phaseMeta(phase: string): PhaseMeta {
 	return PHASES[phase] || PHASES.new;
 }
 
-// Finished rows include successful and failed reviews: both are history, not
-// work the board must keep in front of the user.
+// Finished rows are settled work: a merge, a cancellation or a review that
+// failed. A reviewed PR is not here — it still waits for the approver's 👍, so
+// hiding it would drop the decision the board exists to show.
 export function isFinished(phase: string): boolean {
-	return ['done', 'cancelled', 'reviewed', 'reviewfailed'].includes(phase);
+	return ['done', 'cancelled', 'reviewfailed'].includes(phase);
 }

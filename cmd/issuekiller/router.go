@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1986,6 +1987,59 @@ func (r *Router) HandleClosed(ctx context.Context, fullName string, issue Issue)
 	}()
 }
 
+// clearReviewRow forgets a review whose pull request is no longer open. Once a
+// reviewed PR counts as waiting for the approver, a row that outlived its PR
+// would sit in that list forever: a merge performed on GitHub, a PR closed by
+// hand, or a PR merged while the daemon was down all leave the review axes
+// behind. The PR's security verdict is kept: it is a record of the diff, not a
+// decision waiting for someone.
+func (r *Router) clearReviewRow(fullName string, number int) {
+	st := r.store.Issue(fullName, number)
+	if st.ReviewPhase == "" && st.ReviewID == 0 && st.ReviewCommentID == 0 {
+		return
+	}
+	if st.Phase != "" {
+		// An issue row owns this number; its review belongs to that task.
+		return
+	}
+	r.log.Info("review row %s#%d dropped: the pull request is not open", fullName, number)
+	r.store.UpdateIssue(fullName, number, func(state *IssueState) {
+		state.ReviewPhase = ""
+		state.ReviewID = 0
+		state.ReviewCommentID = 0
+	})
+}
+
+// reconcileReviewRows drops review rows whose pull request GitHub no longer
+// serves as open. The closed listing covers an ordinary merge or a closed PR;
+// a PR GitHub removed (a spam PR answers 404 for its issue) or one older than
+// the listing window is only visible here. It runs once per repo at startup, so
+// the cost is one read per surviving row rather than one per poll, and a row
+// nothing can settle never stays in “needs me”.
+func (r *Router) reconcileReviewRows(ctx context.Context, app *AppContext) {
+	for _, number := range app.Store.IssueNumbers(app.Repo.FullName) {
+		st := r.store.Issue(app.Repo.FullName, number)
+		switch st.ReviewPhase {
+		case "reviewed", "reviewfailed", "reviewflagged":
+		default:
+			continue
+		}
+		if st.Phase != "" {
+			continue
+		}
+		pr, err := app.GH.GetPR(ctx, app.Repo.FullName, number)
+		switch {
+		case err == nil && pr.State == "open":
+			continue
+		case err != nil && !isStatus(err, http.StatusNotFound):
+			// A transient failure must not drop a live row.
+			r.log.Debug("verify review row %s#%d: %v", app.Repo.FullName, number, err)
+			continue
+		}
+		r.clearReviewRow(app.Repo.FullName, number)
+	}
+}
+
 // HandleReopened starts a fresh planning pass for cancelled issues, even when
 // an older plan exists; done issues also start a new round.
 func (r *Router) HandleReopened(ctx context.Context, fullName string, issue Issue) {
@@ -2045,13 +2099,20 @@ func (r *Router) StartupScan(ctx context.Context) {
 			continue
 		}
 		r.log.Debug("startup scan %s: %d open issues", fullName, len(issues))
-		if closedIssues, closedErr := app.GH.ListIssues(ctx, fullName, "closed", nil); closedErr == nil {
-			for _, issue := range closedIssues {
-				if closablePhase(r.store.Issue(fullName, issue.Number).Phase) {
-					r.HandleClosed(ctx, fullName, issue)
+		// The raw listing is used instead of ListIssues because a closed pull
+		// request is what has to clear its review row, not just closed issues.
+		if closed, closedErr := app.GH.ListIssuesAndPRs(ctx, fullName, "closed", nil); closedErr == nil {
+			for _, item := range closed {
+				if item.PullRequest != nil {
+					r.clearReviewRow(fullName, item.Number)
+					continue
+				}
+				if closablePhase(r.store.Issue(fullName, item.Number).Phase) {
+					r.HandleClosed(ctx, fullName, item)
 				}
 			}
 		}
+		r.reconcileReviewRows(ctx, app)
 		for _, issue := range issues {
 			number := issue.Number
 			st := r.store.Issue(fullName, number)
@@ -2229,7 +2290,14 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 	for _, issue := range issues {
 		number := issue.Number
 		if issue.PullRequest != nil {
-			if issue.State == "open" && app.Repo.AutoReview {
+			if issue.State != "open" {
+				// A reviewed PR waits for the approver, so its row must vanish
+				// with the PR instead of lingering as a decision nobody can
+				// make any more.
+				r.clearReviewRow(fullName, number)
+				continue
+			}
+			if app.Repo.AutoReview {
 				if pr, prErr := app.GH.GetPR(ctx, fullName, number); prErr == nil {
 					r.enqueueAutoReview(ctx, app, pr)
 				} else {
@@ -2240,9 +2308,7 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 			// comments, but smee never replays one: a fetch that times out
 			// behind the proxy drops the instruction for good. Re-reading the
 			// recent comments here is what makes that drop recoverable.
-			if issue.State == "open" {
-				freshComments += r.scanComments(ctx, app, number, commentRecoveryWindow)
-			}
+			freshComments += r.scanComments(ctx, app, number, commentRecoveryWindow)
 			continue
 		}
 		st := r.store.Issue(fullName, number)

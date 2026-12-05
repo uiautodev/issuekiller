@@ -209,7 +209,12 @@ deterministic scan's assessment). `ReviewPhase` is a separate axis: the board
 shows it as a review task while `Phase` stays empty, and it never enters the
 issue phase machine. `reviewflagged` is a review stopped by the security scan:
 the row stays visible (not part of the hide-finished set) and counts as waiting
-for the approver.
+for the approver. `reviewed` waits too: the posted review asks for a 👍 that
+fixes and merges the PR, so the row is one of the board's “needs me” tasks and
+is only dropped when the PR is no longer open (`clearReviewRow`, from the poll
+listing, the startup scan's closed listing, or its one-off read of a row that
+listing did not mention) — a merge done on GitHub, a closed PR or a PR GitHub
+removed as spam never leaves a row nobody can settle.
 
 | phase | meaning | who sets it |
 | --- | --- | --- |
@@ -297,7 +302,13 @@ Other rules:
   board task of its own: enqueue and the manual command set `ReviewPhase` to
   `reviewing`, success moves it to `reviewed`, a failed run to `reviewfailed`,
   a security stop to `reviewflagged`, and the dashboard keeps the PR title and
-  link from `SetPRMeta`.
+  link from `SetPRMeta`. `reviewed` waits for the approver's 👍; the row is
+  cleared once the PR is merged or closed, both from the poll listing (`state`
+  other than `open`) and from the startup scan's closed listing, which is also
+  what reconciles rows left behind by a merge done outside the daemon.
+  `reconcileReviewRows` closes the last gap at startup: a row that no listing
+  mentions is re-read once, because a PR GitHub removed as spam answers 404 for
+  its issue and would otherwise stay in “needs me” forever.
 - **Requested review** (`enqueueRequestedReview`) is the third trigger:
   GitHub's “Request a review” with the bot as the reviewer delivers
   `pull_request` / `review_requested`, and `dispatchPullRequest` honors it when
@@ -869,14 +880,15 @@ port, proxy, mirror, release interval or bump returns 400 and nothing is saved.
 `/api/open-url` accepts only absolute http(s) URLs and starts the platform
 helper (`open`/`xdg-open`/`rundll32`) without a shell. Queue depth in
 `/api/state` includes `plan`, `work` and `ci`. `waiting` counts tasks whose phase
-needs the approver (`awaiting_approval`, `pr_open`, `blocked`, `reviewflagged`,
-see `phaseNeedsUser`); the board can be filtered by phase, by project (the repo
-dropdown) and by free text. Tasks have a `kind`: issue rows come from `Phase`,
-review rows from `ReviewPhase` (`reviewing`, `reviewed`, `reviewfailed`,
-`reviewflagged`) and carry the PR title/link. Finished rows include `done`,
-`cancelled`, `reviewed` and `reviewfailed`, so the hide-finished toggle also
-clears review history; a `reviewflagged` row is never hidden because it waits
-for a human decision.
+needs the approver (`awaiting_approval`, `pr_open`, `blocked`, `reviewed`,
+`reviewflagged`, see `phaseNeedsUser`); the board can be filtered by phase, by
+project (the repo dropdown) and by free text. Tasks have a `kind`: issue rows
+come from `Phase`, review rows from `ReviewPhase` (`reviewing`, `reviewed`,
+`reviewfailed`, `reviewflagged`) and carry the PR title/link. Finished rows
+include `done`, `cancelled` and `reviewfailed`, so the hide-finished toggle also
+clears review history; `reviewed` and `reviewflagged` rows are never hidden
+because both wait for a human decision, and a reviewed row disappears only when
+its PR is merged or closed.
 
 The page is a client-rendered SvelteKit SPA in `frontend/` (Svelte 5 runes,
 Tailwind v4, shadcn-svelte CSS tokens). `npm run build` writes it to
@@ -947,8 +959,11 @@ counters and the board, and the console still polls `/api/logs` only after it is
 expanded.
 `planParallel` and `implementParallel` size each repository's own pool, so the
 PLAN/WORK meters are rendered per repository line rather than globally. A board
-toggle hides `done` and `cancelled` tasks on top of the other filters; it is on
-by default, so the board opens on active work.
+toggle hides `done`, `cancelled` and failed-review tasks on top of the other
+filters; it is on by default, so the board opens on active work. A `reviewed`
+row is not “finished” for the toggle: it waits for the approver's 👍 like a
+`pr_open` row waits for a merge, and the daemon removes it once the PR is no
+longer open.
 
 The task drawer and the settings panel are native `<dialog>` elements opened
 with `showModal()`: the browser owns focus containment, `Esc`, focus return and
@@ -1108,7 +1123,7 @@ keeps tests quiet. Notable coverage:
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
 | `reactions_test.go` | polled 👍 on the review prompt (approver only, consumed once) |
 | `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries |
-| `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age |
+| `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age, and a reviewed row is dropped by the poll and by the startup scan once its PR is closed while an unlisted row is kept |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
 | `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label; a merge prompt the settle could not post is remembered and the poll reposts it once, clearing the debt |
 | `gh_test.go` | label transitions and GitHub helpers, `transientGitHubError` (network and 5xx retried, 401/403 and a missing token not), `retryStartup` stopping at a rejected credential |
@@ -1123,7 +1138,7 @@ keeps tests quiet. Notable coverage:
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |
 | `watcher_test.go` | `Store` round-trip, `ReviewedSHA` persistence for auto-review dedup, `ReviewPhase` persistence with an empty issue phase, `retryFetch` recovering a transient webhook read and giving up after the last attempt or a canceled stream |
-| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
+| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, a `reviewed` PR counting as waiting while a failed review does not, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
 | `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation and its fallback to the configured repo list, `/api/update` payload, snapshot without a router |
@@ -1142,8 +1157,10 @@ has its own tests for the directory migration and env fallback
 The dashboard is tested with its own toolchain: `npm --prefix frontend run check`
 (svelte-check), `npm --prefix frontend run test` (Node's test runner against
 `frontend/src/lib/utils.test.ts` for the pure helpers such as `formatStars`,
-`frontend/src/lib/repos.test.ts` for the repo-list normaliser and
-`frontend/src/lib/project-config.test.ts` for the per-project read/write rules)
+`frontend/src/lib/repos.test.ts` for the repo-list normaliser,
+`frontend/src/lib/phases.test.ts` for the waiting/finished phase rules shared
+with `phaseNeedsUser`, and `frontend/src/lib/project-config.test.ts` for the
+per-project read/write rules)
 and
 `npm --prefix frontend run build`. Before changing styles,
 layout, tables, dialogs or theme handling, search the vendored
