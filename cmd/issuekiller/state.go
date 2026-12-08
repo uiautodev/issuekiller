@@ -54,7 +54,20 @@ type IssueState struct {
 	// MergePromptPending means the CI gate went green but posting the merge
 	// invitation failed (a GitHub hiccup). Without the flag the issue would
 	// stay on pr_open with no comment to approve, so the next poll reposts it.
-	MergePromptPending bool  `json:"mergePromptPending,omitempty"`
+	MergePromptPending bool `json:"mergePromptPending,omitempty"`
+	// NetworkRetryStage is "plan" or "work" while the poll waits out a network
+	// outage before resuming that stage; NetworkRetries counts the attempts
+	// already spent and NetworkRetryAt is the earliest next one (RFC3339). The
+	// row stays blocked, but the lifecycle label stays on working: no decision
+	// is needed until the budget runs out.
+	NetworkRetryStage string `json:"networkRetryStage,omitempty"`
+	NetworkRetries    int    `json:"networkRetries,omitempty"`
+	NetworkRetryAt    string `json:"networkRetryAt,omitempty"`
+	// BlockNoticePending means blockIssue could not set the awaiting-approval
+	// label or post the failure comment because GitHub was unreachable. The
+	// poll reposts it once the API answers, so an issue never sits on
+	// agent:working with nothing for the owner to answer.
+	BlockNoticePending bool  `json:"blockNoticePending,omitempty"`
 	ReviewID           int64 `json:"reviewId,omitempty"`
 	ReviewCommentID    int64 `json:"reviewCommentId,omitempty"`
 	// ReviewedSHA is the PR head an automatic review already covered, so a

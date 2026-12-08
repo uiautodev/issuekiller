@@ -1,0 +1,476 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestIsNetworkFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "url error from the GitHub client",
+			err:  &url.Error{Op: "Get", URL: "https://api.github.com/user", Err: errors.New("dial tcp: i/o timeout")},
+			want: true,
+		},
+		{
+			name: "opencode provider event",
+			err:  errors.New("plan failed: coding agent exited 1 (no stderr): ETIMEDOUT: Unable to connect. Is the computer able to access the url?"),
+			want: true,
+		},
+		{
+			name: "proxy refused the connection",
+			err:  errors.New("implement failed: dial socks5 proxy: dial tcp 192.168.10.10:10808: connect: connection refused"),
+			want: true,
+		},
+		{
+			name: "dns failure",
+			err:  &net.DNSError{Err: "no such host", Name: "api.github.com"},
+			want: true,
+		},
+		{
+			name: "git behind a dead proxy",
+			err:  errors.New("fetch base: git fetch failed: fatal: unable to access 'https://github.com/acme/app.git/': Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server"),
+			want: true,
+		},
+		{
+			name: "cancelled stays a cancellation",
+			err:  fmt.Errorf("job failed: %w", context.Canceled),
+			want: false,
+		},
+		{
+			name: "stage timeout is the agent's own problem",
+			err:  errors.New("coding agent timed out after 15m0s"),
+			want: false,
+		},
+		{
+			name: "a rejected credential must not be retried",
+			err:  &APIError{Status: http.StatusUnauthorized, Message: "Bad credentials"},
+			want: false,
+		},
+		{
+			name: "empty plan is a real failure",
+			err:  errors.New("plan is empty"),
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNetworkFailure(tc.err); got != tc.want {
+				t.Fatalf("isNetworkFailure(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNetworkRetryDelayCaps(t *testing.T) {
+	want := map[int]time.Duration{
+		0: time.Minute,
+		1: time.Minute,
+		2: 2 * time.Minute,
+		3: 4 * time.Minute,
+		4: 8 * time.Minute,
+		5: 15 * time.Minute,
+		9: 15 * time.Minute,
+	}
+	for attempt, expected := range want {
+		if got := networkRetryDelay(attempt); got != expected {
+			t.Fatalf("networkRetryDelay(%d) = %s, want %s", attempt, got, expected)
+		}
+	}
+}
+
+func TestNetworkRetryStageOnlyCoversTheFirstPass(t *testing.T) {
+	network := errors.New("plan failed: ETIMEDOUT: Unable to connect")
+	cases := []struct {
+		name string
+		st   IssueState
+		err  error
+		want string
+	}{
+		{"planning resumes the plan", IssueState{Phase: "planning"}, network, "plan"},
+		{"first implementation resumes the work", IssueState{Phase: "implementing"}, network, "work"},
+		{"a revision already has a PR", IssueState{Phase: "implementing", PRNumber: 7}, network, ""},
+		{"an open PR belongs to the CI scans", IssueState{Phase: "pr_open", PRNumber: 7}, network, ""},
+		{"a real failure is not resumed", IssueState{Phase: "planning"}, errors.New("plan is empty"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := networkRetryStage(tc.st, tc.err); got != tc.want {
+				t.Fatalf("networkRetryStage(%+v) = %q, want %q", tc.st, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNetworkRetryDue(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name string
+		at   string
+		want bool
+	}{
+		{"missing timestamp retries now", "", true},
+		{"past timestamp is due", now.Add(-time.Minute).Format(time.RFC3339), true},
+		{"future timestamp waits", now.Add(time.Hour).Format(time.RFC3339), false},
+		{"unparsable timestamp retries now", "not-a-date", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := networkRetryDue(IssueState{NetworkRetryAt: tc.at}, now); got != tc.want {
+				t.Fatalf("networkRetryDue(%q) = %v, want %v", tc.at, got, tc.want)
+			}
+		})
+	}
+}
+
+// blockedAPI is a fake GitHub issue that tracks the two lifecycle labels and
+// the posted comments, so a test can assert what the owner would actually see.
+type blockedAPI struct {
+	mu       sync.Mutex
+	labels   []string
+	comments []string
+	failAll  bool
+}
+
+func (b *blockedAPI) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.failAll {
+			// 400 instead of a 5xx: the client retries transient server errors
+			// with a backoff, which would only slow the test down.
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+			payload := make([]map[string]string, 0, len(b.labels))
+			for _, name := range b.labels {
+				payload = append(payload, map[string]string{"name": name})
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/labels/"):
+			name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			kept := b.labels[:0]
+			for _, item := range b.labels {
+				if item != name {
+					kept = append(kept, item)
+				}
+			}
+			b.labels = kept
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
+			var body struct {
+				Labels []string `json:"labels"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			b.labels = append(b.labels, body.Labels...)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			b.comments = append(b.comments, body.Body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 900 + len(b.comments)})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+}
+
+func (b *blockedAPI) snapshot() (labels, comments []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.labels...), append([]string(nil), b.comments...)
+}
+
+func (b *blockedAPI) setFailAll(fail bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failAll = fail
+}
+
+func newBlockedTestApp(t *testing.T) (*blockedAPI, *AppContext) {
+	t.Helper()
+	fixture := &blockedAPI{}
+	gh, _ := newFakeAPI(t, fixture.handler(t))
+	store := newTestStore(t)
+	app := &AppContext{
+		Cfg:        &Config{},
+		Repo:       RepoConfig{FullName: "acme/app", Language: "en"},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	return fixture, app
+}
+
+func newBlockedTestRouter(store *Store, app *AppContext) *Router {
+	return NewRouter(
+		&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"acme/app": app},
+		"bot", store, NewSilentLogger(),
+	)
+}
+
+func TestBlockIssueSchedulesNetworkRetry(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.Phase = "planning" })
+
+	blockIssue(context.Background(), app, 5, errors.New("plan failed: coding agent exited 1 (no stderr): ETIMEDOUT: Unable to connect"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" || st.NetworkRetryStage != "plan" || st.NetworkRetries != 1 {
+		t.Fatalf("state = %+v, want a blocked plan retry on its first attempt", st)
+	}
+	if st.BlockNoticePending {
+		t.Fatal("a network failure must wait for the retry, not leave a notice debt")
+	}
+	labels, comments := fixture.snapshot()
+	if len(comments) != 0 {
+		t.Fatalf("posted %d comments during the outage, want none: %v", len(comments), comments)
+	}
+	if !hasLabelName(labels, workingLabel) {
+		t.Fatalf("labels = %v, want %s while the retry is pending", labels, workingLabel)
+	}
+	at, err := time.Parse(time.RFC3339, st.NetworkRetryAt)
+	if err != nil {
+		t.Fatalf("NetworkRetryAt = %q: %v", st.NetworkRetryAt, err)
+	}
+	if wait := time.Until(at); wait < 30*time.Second || wait > 2*time.Minute {
+		t.Fatalf("first retry in %s, want about a minute", wait)
+	}
+}
+
+func TestBlockIssueRetryKeepsTheAttemptCount(t *testing.T) {
+	_, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "planning"
+		st.NetworkRetryStage = "plan"
+		st.NetworkRetries = 3
+	})
+
+	blockIssue(context.Background(), app, 5, errors.New("plan failed: ETIMEDOUT: Unable to connect"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.NetworkRetries != 3 {
+		t.Fatalf("NetworkRetries = %d, want the retry job's attempt to be kept", st.NetworkRetries)
+	}
+	at, err := time.Parse(time.RFC3339, st.NetworkRetryAt)
+	if err != nil {
+		t.Fatalf("NetworkRetryAt = %q: %v", st.NetworkRetryAt, err)
+	}
+	if wait := time.Until(at); wait < 3*time.Minute || wait > 5*time.Minute {
+		t.Fatalf("next retry in %s, want the 4m step of the backoff", wait)
+	}
+}
+
+func TestBlockIssueStillPostsTheFailureNotice(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "implementing"
+		st.NetworkRetryStage = "plan"
+		st.NetworkRetries = 2
+	})
+
+	blockIssue(context.Background(), app, 5, errors.New("implement failed: coding agent exited 1 (no stderr): tests failed"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" || st.NetworkRetryStage != "" || st.NetworkRetries != 0 {
+		t.Fatalf("state = %+v, want a plain blocked task with no retry armed", st)
+	}
+	labels, comments := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, want %s", labels, awaitingLabel)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("posted %d comments, want the failure notice", len(comments))
+	}
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending set although the notice landed")
+	}
+	if st.StatusCommentID == 0 {
+		t.Fatal("StatusCommentID not recorded, so a 👍 cannot retry")
+	}
+}
+
+func TestBlockIssueKeepsTheNoticeDebtWhenTheAPIIsDown(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	fixture.setFailAll(true)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.Phase = "implementing" })
+
+	blockIssue(context.Background(), app, 5, errors.New("implement failed: coding agent exited 1 (no stderr): tests failed"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" {
+		t.Fatalf("Phase = %q, want blocked", st.Phase)
+	}
+	if !st.BlockNoticePending {
+		t.Fatal("BlockNoticePending = false, want the poll to repost the notice")
+	}
+	_, comments := fixture.snapshot()
+	if len(comments) != 0 {
+		t.Fatalf("posted %d comments through a dead API, want none", len(comments))
+	}
+}
+
+func TestRepostBlockNoticeKeepsTheDebtUntilItLands(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.BlockedReason = "plan failed: ETIMEDOUT: Unable to connect"
+		st.BlockNoticePending = true
+	})
+	fixture.setFailAll(true)
+	router := newBlockedTestRouter(app.Store, app)
+
+	router.retryNetworkBlocked(context.Background(), app)
+	if !app.Store.Issue("acme/app", 5).BlockNoticePending {
+		t.Fatal("BlockNoticePending cleared although the repost failed")
+	}
+
+	fixture.setFailAll(false)
+	router.retryNetworkBlocked(context.Background(), app)
+	st := app.Store.Issue("acme/app", 5)
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending stayed set after the repost landed")
+	}
+	if st.StatusCommentID == 0 {
+		t.Fatal("StatusCommentID not recorded after the repost")
+	}
+	labels, comments := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, want %s", labels, awaitingLabel)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("posted %d comments, want one failure notice", len(comments))
+	}
+
+	// The debt is paid: another scan must not post a second notice.
+	router.retryNetworkBlocked(context.Background(), app)
+	if _, again := fixture.snapshot(); len(again) != 1 {
+		t.Fatalf("posted %d comments after the debt was paid, want 1", len(again))
+	}
+}
+
+func TestRetryNetworkBlockedEnqueuesAndBacksOff(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.BlockedReason = "implement failed: ETIMEDOUT: Unable to connect"
+		st.NetworkRetryStage = "work"
+		st.NetworkRetries = 1
+		st.NetworkRetryAt = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	})
+	router := newBlockedTestRouter(app.Store, app)
+
+	// The retry job's first read fails, which leaves the attempt armed just
+	// like a second outage; nothing in this test reaches the coding agent.
+	fixture.setFailAll(true)
+	router.retryNetworkBlocked(context.Background(), app)
+	router.waitInactive(context.Background(), "acme/app#5", 2*time.Second)
+	fixture.setFailAll(false)
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.NetworkRetries != 2 {
+		t.Fatalf("NetworkRetries = %d, want the retry to count once it was queued", st.NetworkRetries)
+	}
+	if st.NetworkRetryStage != "work" {
+		t.Fatalf("NetworkRetryStage = %q, want the retry to stay armed", st.NetworkRetryStage)
+	}
+	at, err := time.Parse(time.RFC3339, st.NetworkRetryAt)
+	if err != nil {
+		t.Fatalf("NetworkRetryAt = %q: %v", st.NetworkRetryAt, err)
+	}
+	if time.Until(at) <= 0 {
+		t.Fatalf("NetworkRetryAt = %s, want the next attempt in the future", at)
+	}
+
+	// Still backing off: a scan inside the window must not spend another try.
+	router.retryNetworkBlocked(context.Background(), app)
+	if got := app.Store.Issue("acme/app", 5).NetworkRetries; got != 2 {
+		t.Fatalf("NetworkRetries = %d after a scan inside the backoff window, want 2", got)
+	}
+}
+
+func TestRetryNetworkBlockedStopsAtTheBudget(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.BlockedReason = "plan failed: ETIMEDOUT: Unable to connect"
+		st.NetworkRetryStage = "plan"
+		st.NetworkRetries = networkRetryAttempts
+	})
+	router := newBlockedTestRouter(app.Store, app)
+
+	router.retryNetworkBlocked(context.Background(), app)
+	router.waitInactive(context.Background(), "acme/app#5", 2*time.Second)
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.NetworkRetryStage != "" || st.NetworkRetries != 0 || st.NetworkRetryAt != "" {
+		t.Fatalf("state = %+v, want the exhausted retry cleared", st)
+	}
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending set although the API answered")
+	}
+	labels, comments := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, want %s once the budget ran out", labels, awaitingLabel)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("posted %d comments, want one exhaustion notice", len(comments))
+	}
+	if !strings.Contains(comments[0], "Gave up after 5 attempts") {
+		t.Fatalf("notice = %q, want the retry count", comments[0])
+	}
+
+	router.retryNetworkBlocked(context.Background(), app)
+	if _, again := fixture.snapshot(); len(again) != 1 {
+		t.Fatalf("posted %d comments after giving up, want no duplicate", len(again))
+	}
+}
+
+func TestRetryNetworkBlockedDropsStaleBookkeeping(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "pr_open"
+		st.NetworkRetryStage = "work"
+		st.NetworkRetries = 2
+		st.NetworkRetryAt = time.Now().Format(time.RFC3339)
+		st.BlockNoticePending = true
+	})
+	router := newBlockedTestRouter(app.Store, app)
+
+	router.retryNetworkBlocked(context.Background(), app)
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.NetworkRetryStage != "" || st.NetworkRetries != 0 || st.NetworkRetryAt != "" || st.BlockNoticePending {
+		t.Fatalf("state = %+v, want the stale retry bookkeeping cleared", st)
+	}
+	_, comments := fixture.snapshot()
+	if len(comments) != 0 {
+		t.Fatalf("posted %d comments for a task that moved on, want none", len(comments))
+	}
+}
+
+func hasLabelName(labels []string, want string) bool {
+	for _, name := range labels {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}

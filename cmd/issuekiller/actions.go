@@ -3134,16 +3134,29 @@ func doCancel(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 }
 
 // postStatusComment posts a "needs you" message and remembers it, so a 👍 on it
-// retries the task.
-func postStatusComment(ctx context.Context, app *AppContext, number int, body string) {
+// retries the task. It reports the API failure so a caller that must not lose
+// the notice (blockIssue) can repost it on the next poll.
+func postStatusComment(ctx context.Context, app *AppContext, number int, body string) error {
 	posted, err := app.GH.PostComment(ctx, app.Repo.FullName, number, body)
 	if err != nil {
 		app.Log.Warn("post status comment for %s#%d: %v", app.Repo.FullName, number, err)
-		return
+		return err
 	}
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
 		state.StatusCommentID = posted.ID
 	})
+	return nil
+}
+
+// blockNoticeBody renders the "Something went wrong" comment. note is an extra
+// line above the error (used when the network retry budget ran out).
+func blockNoticeBody(app *AppContext, number int, note, message string) string {
+	body := app.text(number, "error.title") + "\n\n"
+	if note != "" {
+		body += note + "\n\n"
+	}
+	return body + fmt.Sprintf("```\n%s\n```\n\n%s", tailString(message, 12),
+		fmt.Sprintf(app.text(number, "error.hint"), app.AgentLogin))
 }
 
 func blockIssue(ctx context.Context, app *AppContext, number int, err error) {
@@ -3153,13 +3166,38 @@ func blockIssue(ctx context.Context, app *AppContext, number int, err error) {
 	}
 	message := sanitize(err.Error())
 	app.Log.Error("job for %s#%d failed: %s", app.Repo.FullName, number, message)
+	st := app.Store.Issue(app.Repo.FullName, number)
+	if stage := networkRetryStage(st, err); stage != "" {
+		// The failure happened before the work did, so the poll can redo it
+		// once connectivity is back. Posting the notice now would usually fail
+		// the same way; the retry scan owns it (and the final label) instead.
+		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+			state.Phase = "blocked"
+			state.BlockedReason = message
+			state.BlockedByCI = false
+			if state.NetworkRetryStage != stage {
+				state.NetworkRetries = 1
+			}
+			state.NetworkRetryStage = stage
+			state.NetworkRetryAt = time.Now().UTC().Add(networkRetryDelay(state.NetworkRetries)).Format(time.RFC3339)
+			// The retry supersedes any notice still owed from an earlier block:
+			// the scan posts a fresh one only if the budget runs out.
+			state.BlockNoticePending = false
+		})
+		_ = app.GH.SetAgentState(ctx, app.Repo.FullName, number, workingLabel)
+		app.Log.Warn("network failure for %s#%d; the poll will retry the %s stage", app.Repo.FullName, number, stage)
+		return
+	}
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
 		state.Phase = "blocked"
 		state.BlockedReason = message
 		state.BlockedByCI = false
+		state.NetworkRetryStage = ""
+		state.NetworkRetries = 0
+		state.NetworkRetryAt = ""
+		state.BlockNoticePending = false
 	})
-	app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
-	postStatusComment(ctx, app, number,
-		fmt.Sprintf("%s\n\n```\n%s\n```\n\n%s", app.text(number, "error.title"), tailString(message, 12),
-			fmt.Sprintf(app.text(number, "error.hint"), app.AgentLogin)))
+	// The poll reposts whichever half failed: without the label and the comment
+	// the issue shows agent:working with nothing for the owner to answer.
+	finishBlockNotice(ctx, app, number, blockNoticeBody(app, number, "", message))
 }
