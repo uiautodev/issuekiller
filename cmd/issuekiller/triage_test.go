@@ -203,15 +203,22 @@ func TestCancelActiveStopsBuildJob(t *testing.T) {
 
 // fakeRunner stands in for a coding-agent CLI: triage only needs its text.
 type fakeRunner struct {
-	text  string
-	calls int
+	text      string
+	calls     int
+	sessionID string
+	cleaned   []string
 }
 
 func (f *fakeRunner) ID() string { return "fake" }
 
 func (f *fakeRunner) Run(context.Context, RunnerOptions) (RunnerResult, error) {
 	f.calls++
-	return RunnerResult{Text: f.text}, nil
+	return RunnerResult{Text: f.text, SessionID: f.sessionID}, nil
+}
+
+func (f *fakeRunner) CleanSession(_ context.Context, sessionID string) error {
+	f.cleaned = append(f.cleaned, sessionID)
+	return nil
 }
 
 // triageTestRepo creates a bare remote plus a clone so fetchBase and the
@@ -298,6 +305,27 @@ func TestShouldBuildDirectlyFollowsTheTriageAnswer(t *testing.T) {
 	runner.text = "I think both are fine"
 	if shouldBuildDirectly(context.Background(), app, trigger, issue) {
 		t.Fatal("an unreadable triage answer must fall back to planning")
+	}
+}
+
+func TestTriageCleansItsOneOffSession(t *testing.T) {
+	oldDir := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = oldDir })
+
+	local := triageTestRepo(t)
+	app, _ := triageTestApp(t, local, nil)
+	runner := &fakeRunner{text: "build", sessionID: "triage-session"}
+	oldRunner := runnerFor
+	runnerFor = func(string) (CodingRunner, error) { return runner, nil }
+	t.Cleanup(func() { runnerFor = oldRunner })
+
+	issue := Issue{Number: 1, Title: "add a flag", Body: "add --json to the list command"}
+	if !shouldBuildDirectly(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "triage"}, issue) {
+		t.Fatal("triage build should skip the plan")
+	}
+	if len(runner.cleaned) != 1 || runner.cleaned[0] != "triage-session" {
+		t.Fatalf("cleaned = %v, want [triage-session]", runner.cleaned)
 	}
 }
 

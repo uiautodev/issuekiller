@@ -56,6 +56,11 @@ flowchart LR
   带 `bug` 标签的 issue 仍然直接复现、修复并补回归测试。
 - **每个 issue 一个 worktree。** 独立分支、bot 提交作者，永远不碰你的工作区，
   重启后自动续跑。
+- **用完自己清理。** 任务完成或取消时，worktree 和编码 agent 的会话一起删除；
+  triage、自检、PR review、改 PR 这类一次性会话在跑完（包括失败）后立即删除。
+  opencode 用自带的 `session delete`；Claude Code、Codex、Pi、Oh My Pi 没有删除
+  命令，只按记录过的 session id 删除它们各自存储里的那个会话文件。`state.json`
+  里的 session id 也会清空，所以已完成的任务再 `@agent continue` 会从新会话开始。
 - **自己验证、自己修 CI。** 编码 agent 写下 `checks.json`，daemon 负责跑；失败、
   CI 变红或卡住都回到 agent 手里，轮次用完才停在 `blocked`。因 CI 失败停下的
   任务，等 PR 检查转绿后会自动重试合并。开 PR 之前，还会用一个独立的 agent session

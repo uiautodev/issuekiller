@@ -460,6 +460,8 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 		LogFile: filepath.Join(runDir, fmt.Sprintf("triage-%s.log", app.Repo.CodingAgent)),
 		Log:     app.Log,
 	})
+	// Triage never runs again: remove its session even when the verdict failed.
+	cleanSession(ctx, app, result.SessionID)
 	if err != nil {
 		app.Log.Warn("triage %s#%d failed: %v", app.Repo.FullName, number, err)
 		return false
@@ -824,6 +826,9 @@ func doReviewPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 			LogFile:      filepath.Join(runDir, fmt.Sprintf("review-%s.log", app.Repo.CodingAgent)),
 			Log:          app.Log,
 		})
+		// The review session is read-only and never resumed; remove it even
+		// when the run failed or was killed after writing review.json.
+		cleanSession(ctx, app, result.SessionID)
 		if err != nil {
 			// The kill can land a second after the agent wrote its result,
 			// which is exactly what a review looks like: the last step of the
@@ -1316,7 +1321,7 @@ func doModifyPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		postReviewFailure(ctx, app, number, err)
 		return false
 	}
-	if _, err := runner.Run(ctx, RunnerOptions{
+	result, err := runner.Run(ctx, RunnerOptions{
 		Cwd:     worktree,
 		Prompt:  prompt,
 		Model:   app.Repo.Model,
@@ -1325,7 +1330,10 @@ func doModifyPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		Timeout: app.Cfg.ImplementTimeout,
 		LogFile: filepath.Join(runDir, fmt.Sprintf("modify-pr-%s.log", app.Repo.CodingAgent)),
 		Log:     app.Log,
-	}); err != nil {
+	})
+	// A modify run works on a throwaway worktree and is never resumed.
+	cleanSession(ctx, app, result.SessionID)
+	if err != nil {
 		postReviewFailure(ctx, app, number, fmt.Errorf("modify agent: %w", err))
 		return false
 	}
@@ -1757,6 +1765,9 @@ func runSelfReviewAgent(ctx context.Context, app *AppContext, issue Issue, workt
 		LogFile: filepath.Join(runDir, fmt.Sprintf("self-review-%d-%s.log", round, app.Repo.CodingAgent)),
 		Log:     app.Log,
 	})
+	// The self-review deliberately does not share the implement session; it is
+	// never resumed, so remove it as soon as the verdict is read.
+	cleanSession(ctx, app, result.SessionID)
 	if err != nil {
 		app.Log.Warn("self-review %s#%d failed: %v", app.Repo.FullName, number, err)
 		return reviewResult{}, false
@@ -3037,6 +3048,7 @@ func finishMergedIssue(ctx context.Context, app *AppContext, number int, st Issu
 	if err == nil && current.State == "open" {
 		_ = app.GH.UpdateIssue(ctx, app.Repo.FullName, number, map[string]any{"state": "closed", "state_reason": "completed"})
 	}
+	cleanSession(ctx, app, st.SessionID)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		deleteLocalBranch(ctx, app.Local, st.Branch)
@@ -3046,6 +3058,7 @@ func finishMergedIssue(ctx context.Context, app *AppContext, number int, st Issu
 		state.Phase = "done"
 		state.MergedAt = nowISO()
 		state.BlockedByCI = false
+		state.SessionID = ""
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, "")
 	_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
@@ -3070,6 +3083,7 @@ func cancelUnmergedPR(ctx context.Context, app *AppContext, issue Issue, st Issu
 	if st.Branch != "" {
 		_ = app.GH.DeleteBranch(ctx, app.Repo.FullName, st.Branch)
 	}
+	cleanSession(ctx, app, st.SessionID)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		if st.Branch != "" {
@@ -3083,6 +3097,7 @@ func cancelUnmergedPR(ctx context.Context, app *AppContext, issue Issue, st Issu
 		state.Worktree = ""
 		state.Branch = ""
 		state.BlockedByCI = false
+		state.SessionID = ""
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, "")
 }
@@ -3096,6 +3111,7 @@ func doCloseIssue(ctx context.Context, app *AppContext, issue Issue, st IssueSta
 			_ = app.GH.DeleteBranch(ctx, app.Repo.FullName, st.Branch)
 		}
 	}
+	cleanSession(ctx, app, st.SessionID)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		if st.Branch != "" {
@@ -3107,6 +3123,7 @@ func doCloseIssue(ctx context.Context, app *AppContext, issue Issue, st IssueSta
 		state.CancelledAt = nowISO()
 		state.IssueClosed = true
 		state.BlockedByCI = false
+		state.SessionID = ""
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, "")
 }
@@ -3119,6 +3136,7 @@ func doCancel(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 	number := issue.Number
 	app.Log.Info("cancel for %s#%d", app.Repo.FullName, number)
 	react(ctx, app, trigger, "confused")
+	cleanSession(ctx, app, st.SessionID)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, false)
 		deleteLocalBranch(ctx, app.Local, st.Branch)
@@ -3129,6 +3147,7 @@ func doCancel(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 		state.IssueClosed = false
 		state.Worktree = ""
 		state.Branch = ""
+		state.SessionID = ""
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, "")
 }

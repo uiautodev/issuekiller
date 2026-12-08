@@ -436,7 +436,7 @@ token already has.
 | --- | --- | --- |
 | `opencode` (default) | opencode | `opencode run --format json --auto [--model] [--session]` |
 | `claude` | Claude Code | `claude -p --output-format json --permission-mode bypassPermissions [--model] [--resume/--session-id] --add-dir <runDir>` |
-| `codex` | Codex CLI | `codex exec --cd <worktree> --full-auto [--model] [--add-dir <runDir>] --output-last-message <file>` |
+| `codex` | Codex CLI | `codex exec --cd <worktree> --full-auto [--model] [--add-dir <runDir>] --json --output-last-message <file>` |
 | `pi` | Pi | `pi -p --mode json [--model] --session-id <id>` |
 | `omp` | Oh My Pi | `omp -p --mode json [--model] [--resume <id>]` |
 
@@ -446,6 +446,26 @@ Sessions are reused for fix rounds where the CLI supports it (opencode
 a fresh run with full context). Pi's `--resume` is not used: in print mode it
 opens the interactive session picker instead of resuming, so the daemon always
 passes `--session-id` for Pi, reusing the stored id on later stages.
+
+Sessions are also removed when they are no longer needed: a task's session is
+deleted when it reaches `done`/`cancelled`, before the worktree is removed, and
+the one-off triage, self-review, PR review and modify-PR sessions are deleted as
+soon as they finish. `state.json` drops the `sessionId` after that. Cleanup is
+best effort and only ever uses the id the daemon recorded for the task.
+
+| `codingAgent` | how its session is deleted |
+| --- | --- |
+| `opencode` | `opencode session delete <id>` |
+| `claude` | removes `~/.claude/projects/<project>/<id>.jsonl` and its `<id>/` directory; the CLI has no delete command |
+| `codex` | removes `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`); the CLI has no delete command, so the id is read from `--json` |
+| `pi` | removes `~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`; the CLI has no delete command |
+| `omp` | removes `~/.omp/agent/sessions/<project>/<timestamp>_<id>.jsonl` (default profile, named profiles and the XDG layout); the CLI has no delete command |
+
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
+`PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` are honoured
+when set. A cleanup failure is logged as a warning and does not change the task
+phase. Once a task's session is gone, `@agent continue` starts a fresh session
+instead of resuming the old context.
 
 Pi and omp read their model providers from their own config files, not from
 the daemon config: `~/.pi/agent/models.json` for Pi,
