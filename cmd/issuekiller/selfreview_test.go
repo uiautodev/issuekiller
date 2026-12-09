@@ -359,9 +359,15 @@ type stageRunner struct {
 	reviews    int
 	repairs    int
 	errs       []string
+	cleaned    []string
 }
 
 func (r *stageRunner) ID() string { return "fake" }
+
+func (r *stageRunner) CleanSession(_ context.Context, sessionID string) error {
+	r.cleaned = append(r.cleaned, sessionID)
+	return nil
+}
 
 func (r *stageRunner) Run(_ context.Context, opts RunnerOptions) (RunnerResult, error) {
 	switch {
@@ -382,7 +388,7 @@ func (r *stageRunner) Run(_ context.Context, opts RunnerOptions) (RunnerResult, 
 		if err := os.WriteFile(filepath.Join(opts.RunDir, "review.json"), []byte(r.reviewJSON[i]), 0o644); err != nil {
 			r.errs = append(r.errs, err.Error())
 		}
-		return RunnerResult{Text: "self-review done"}, nil
+		return RunnerResult{Text: "self-review done", SessionID: fmt.Sprintf("self-review-%d", i+1)}, nil
 	case strings.Contains(opts.Prompt, "A maintainer asked you to update an existing pull request"):
 		r.repairs++
 		if opts.SessionID != "impl-session" {
@@ -517,6 +523,16 @@ func TestDoImplementSelfReview(t *testing.T) {
 			}
 			if runner.reviews != tc.wantReview || runner.repairs != tc.wantRepair {
 				t.Fatalf("reviews = %d, repairs = %d; want %d and %d", runner.reviews, runner.repairs, tc.wantReview, tc.wantRepair)
+			}
+			// Every read-only self-review is one-off; the implement session that
+			// revise/CI repair continue must survive.
+			if len(runner.cleaned) != tc.wantReview {
+				t.Fatalf("cleaned = %v, want %d self-review sessions", runner.cleaned, tc.wantReview)
+			}
+			for _, id := range runner.cleaned {
+				if id == "impl-session" {
+					t.Fatalf("the implement session was cleaned: %v", runner.cleaned)
+				}
 			}
 			if state := store.Issue("o/r", 5); state.Phase != "pr_open" || state.PRNumber != 12 {
 				t.Fatalf("state = %+v, want the PR opened", state)

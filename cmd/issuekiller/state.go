@@ -38,19 +38,23 @@ type Shot struct {
 }
 
 type IssueState struct {
-	Phase             string  `json:"phase"`
-	Plan              string  `json:"plan,omitempty"`
-	PlanCommentID     int64   `json:"planCommentId,omitempty"`
-	SessionID         string  `json:"sessionId,omitempty"`
-	LastCommentID     int64   `json:"lastCommentId,omitempty"`
-	ProcessedComments []int64 `json:"processedComments,omitempty"`
-	ProcessedFeedback []int64 `json:"processedFeedback,omitempty"`
-	ExtraNotes        string  `json:"extraNotes,omitempty"`
-	Branch            string  `json:"branch,omitempty"`
-	Worktree          string  `json:"worktree,omitempty"`
-	PRNumber          int     `json:"prNumber,omitempty"`
-	PRURL             string  `json:"prUrl,omitempty"`
-	PRCommentID       int64   `json:"prCommentId,omitempty"`
+	Phase         string `json:"phase"`
+	Plan          string `json:"plan,omitempty"`
+	PlanCommentID int64  `json:"planCommentId,omitempty"`
+	SessionID     string `json:"sessionId,omitempty"`
+	// SessionIDs keeps every session a task created, because codex opens a new
+	// thread per stage/fix round. Cleanup deletes all of them, not only the
+	// latest SessionID.
+	SessionIDs        []string `json:"sessionIds,omitempty"`
+	LastCommentID     int64    `json:"lastCommentId,omitempty"`
+	ProcessedComments []int64  `json:"processedComments,omitempty"`
+	ProcessedFeedback []int64  `json:"processedFeedback,omitempty"`
+	ExtraNotes        string   `json:"extraNotes,omitempty"`
+	Branch            string   `json:"branch,omitempty"`
+	Worktree          string   `json:"worktree,omitempty"`
+	PRNumber          int      `json:"prNumber,omitempty"`
+	PRURL             string   `json:"prUrl,omitempty"`
+	PRCommentID       int64    `json:"prCommentId,omitempty"`
 	// MergePromptPending means the CI gate went green but posting the merge
 	// invitation failed (a GitHub hiccup). Without the flag the issue would
 	// stay on pr_open with no comment to approve, so the next poll reposts it.

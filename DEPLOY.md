@@ -436,7 +436,7 @@ token already has.
 | --- | --- | --- |
 | `opencode` (default) | opencode | `opencode run --format json --auto [--model] [--session]` |
 | `claude` | Claude Code | `claude -p --output-format json --permission-mode bypassPermissions [--model] [--resume/--session-id] --add-dir <runDir>` |
-| `codex` | Codex CLI | `codex exec --cd <worktree> --full-auto [--model] [--add-dir <runDir>] --output-last-message <file>` |
+| `codex` | Codex CLI | `codex exec --cd <worktree> --full-auto [--model] [--add-dir <runDir>] --json --output-last-message <file>` |
 | `pi` | Pi | `pi -p --mode json [--model] --session-id <id>` |
 | `omp` | Oh My Pi | `omp -p --mode json [--model] [--resume <id>]` |
 
@@ -446,6 +446,40 @@ Sessions are reused for fix rounds where the CLI supports it (opencode
 a fresh run with full context). Pi's `--resume` is not used: in print mode it
 opens the interactive session picker instead of resuming, so the daemon always
 passes `--session-id` for Pi, reusing the stored id on later stages.
+
+Sessions are also removed when they are no longer needed: a task's sessions are
+deleted when it reaches `done`/`cancelled`, before the worktree is removed, and
+the one-off triage, self-review, PR review and modify-PR sessions are deleted as
+soon as they finish. `state.json` keeps the current `sessionId` plus every older
+id in `sessionIds` (codex opens a new thread each stage/fix round); the ids are
+snapshotted and cleared in one update, then deleted under one 20 s budget, one
+walk per session store. Cleanup is best effort and only ever uses ids the daemon
+recorded for the task. A reviewed PR merged outside the issue flow queues the
+same cleanup after the issue's work and CI jobs, so an active repair is never
+deleted under.
+
+| `codingAgent` | how its session is deleted |
+| --- | --- |
+| `opencode` | `opencode session delete <id>` |
+| `claude` | removes `~/.claude/projects/<project>/<id>.jsonl` and its `<id>/` directory; the CLI has no delete command |
+| `codex` | removes `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`) plus the matching `~/.codex/session_index.jsonl` row; the CLI has no delete command, so the id is read from `--json` |
+| `pi` | removes `~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`; the CLI has no delete command |
+| `omp` | removes `~/.omp/agent/sessions/<project>/<timestamp>_<id>.jsonl` (default profile, named profiles and the XDG layout); the CLI has no delete command |
+
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
+`PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` are honoured
+when set; `PI_CONFIG_DIR` is omp's config-root override and may be absolute,
+`~/...` or relative to home. Pi's `settings.json` `sessionDir` is honoured when
+absolute (or `~/...`); a relative value depends on the run directory, so use
+`PI_CODING_AGENT_SESSION_DIR` for that case. For
+codex the matching `session_index.jsonl` row is removed as well; the file is
+re-read before the rewrite and retried if another codex appended, though a
+last-moment append can still be lost. Its SQLite thread list is left to codex's
+own reconciliation once the rollout is gone. File cleanup checks the single 20 s
+deadline during the walk, not only for opencode's subprocess. A cleanup failure
+is logged as a warning and does not change the task phase. Once a task's session
+is gone, `@agent continue` starts a fresh session instead of resuming the old
+context.
 
 Pi and omp read their model providers from their own config files, not from
 the daemon config: `~/.pi/agent/models.json` for Pi,

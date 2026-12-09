@@ -210,11 +210,16 @@ const (
 	stagePlan jobStage = iota
 	stageWork
 	stageCI
+	stageCleanup
 )
 
 // ciWorkers is how many pull-request CI settles may run per repository. They
 // live on their own queue so a slow CI never occupies an implementation slot.
 const ciWorkers = 2
+
+// cleanupWorkers handles post-merge session/worktree cleanup. It runs outside
+// the work and CI queues so waiting for their jobs cannot deadlock a worker.
+const cleanupWorkers = 1
 
 type routerJob struct {
 	key string
@@ -223,9 +228,10 @@ type routerJob struct {
 }
 
 type repoPool struct {
-	plan chan routerJob
-	work chan routerJob
-	ci   chan routerJob
+	plan    chan routerJob
+	work    chan routerJob
+	ci      chan routerJob
+	cleanup chan routerJob
 }
 
 type Router struct {
@@ -278,9 +284,10 @@ func NewRouter(cfg *Config, contexts map[string]*AppContext, agentLogin string, 
 	// longer blocks another repo's work.
 	for fullName := range contexts {
 		pool := &repoPool{
-			plan: make(chan routerJob, 32),
-			work: make(chan routerJob, 32),
-			ci:   make(chan routerJob, 32),
+			plan:    make(chan routerJob, 32),
+			work:    make(chan routerJob, 32),
+			ci:      make(chan routerJob, 32),
+			cleanup: make(chan routerJob, 32),
 		}
 		router.pools[fullName] = pool
 		for i := 0; i < planWorkers; i++ {
@@ -292,9 +299,13 @@ func NewRouter(cfg *Config, contexts map[string]*AppContext, agentLogin string, 
 		for i := 0; i < ciWorkers; i++ {
 			go router.worker(pool.ci)
 		}
+		for i := 0; i < cleanupWorkers; i++ {
+			go router.worker(pool.cleanup)
+		}
 	}
 	for fullName, app := range contexts {
 		app.EnqueueCI = router.ciSettler(fullName, app)
+		app.EnqueueCleanup = router.cleanupSettler(fullName, app)
 	}
 	return router
 }
@@ -338,6 +349,36 @@ func (r *Router) ciSettler(fullName string, app *AppContext) func(number int) {
 					app.Log.Warn("post merge prompt for %s#%d: %v (will retry on the next poll)", fullName, number, err)
 				}
 			}
+		})
+	}
+}
+
+// cleanupSettler schedules the post-merge cleanup on its own queue, outside the
+// work and CI workers. It waits for every job that may still use the issue's
+// worktree or agent session before deleting either.
+func (r *Router) cleanupSettler(fullName string, app *AppContext) func(number int) {
+	return func(number int) {
+		if r.store == nil {
+			return
+		}
+		key := fmt.Sprintf("%s#%d#cleanup", fullName, number)
+		r.enqueue(fullName, key, stageCleanup, func(jobCtx context.Context) {
+			waitCtx, cancel := context.WithTimeout(jobCtx, 20*time.Minute)
+			defer cancel()
+			for _, issueKey := range issueJobKeys(fullName, number) {
+				r.waitInactive(waitCtx, issueKey, 20*time.Minute)
+			}
+			if waitCtx.Err() != nil {
+				app.Log.Warn("cleanup for %s#%d skipped: an issue job is still running", fullName, number)
+				return
+			}
+			// A reopen or a new round owns the state now; do not delete its
+			// sessions or worktree.
+			st := r.store.Issue(fullName, number)
+			if st.Phase != "done" && st.Phase != "cancelled" {
+				return
+			}
+			finishIssueCleanup(jobCtx, app, number)
 		})
 	}
 }
@@ -407,6 +448,8 @@ func (r *Router) enqueueBefore(fullName, key string, stage jobStage, before func
 		queue = pool.plan
 	case stageCI:
 		queue = pool.ci
+	case stageCleanup:
+		queue = pool.cleanup
 	}
 	queue <- routerJob{key: key, ctx: jobCtx, fn: r.serialize(fullName, key, stage, fn)}
 	return true
@@ -2210,6 +2253,7 @@ func (r *Router) HandleReopened(ctx context.Context, fullName string, issue Issu
 			state.Branch = ""
 			state.Worktree = ""
 			state.SessionID = ""
+			state.SessionIDs = nil
 			state.MergedAt = ""
 			state.IssueClosed = false
 		})
@@ -2226,6 +2270,7 @@ func (r *Router) HandleReopened(ctx context.Context, fullName string, issue Issu
 			state.Branch = ""
 			state.Worktree = ""
 			state.SessionID = ""
+			state.SessionIDs = nil
 			state.MergedAt = ""
 			state.BlockedReason = ""
 		})
