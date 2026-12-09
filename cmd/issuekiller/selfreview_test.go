@@ -101,9 +101,12 @@ func TestRunSelfReviewRepairsOnceWhenTheRecheckApproves(t *testing.T) {
 func TestRunSelfReviewStopsRepairingWhenTheRecheckApproves(t *testing.T) {
 	reviews, repairs := 0, 0
 	out := runSelfReview(context.Background(), selfReviewSteps{
+		// A budget larger than one round proves the loop stops because the
+		// re-check approved, not because the cap was reached.
+		maxRounds: 3,
 		review: func(context.Context) (reviewResult, bool) {
 			reviews++
-			if reviews <= 2 {
+			if reviews <= 1 {
 				return reviewResult{Verdict: "request_changes", Findings: []reviewFinding{{Path: "a.go", Line: 1, Body: "bug"}}}, true
 			}
 			return reviewResult{Verdict: "approve"}, true
@@ -113,10 +116,10 @@ func TestRunSelfReviewStopsRepairingWhenTheRecheckApproves(t *testing.T) {
 			return nil, true, nil
 		},
 	})
-	if reviews != 3 || repairs != 2 {
-		t.Fatalf("reviews = %d, repairs = %d; want 3 and 2", reviews, repairs)
+	if reviews != 2 || repairs != 1 {
+		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1: the approved re-check stops a 3-round budget early", reviews, repairs)
 	}
-	if !out.Applied || out.Rounds != 2 || selfReviewNeedsFix(out.Final) {
+	if !out.Applied || out.Rounds != 1 || selfReviewNeedsFix(out.Final) {
 		t.Fatalf("outcome = %+v", out)
 	}
 }
@@ -137,10 +140,10 @@ func TestRunSelfReviewCapsRepairRounds(t *testing.T) {
 			return nil, true, nil
 		},
 	})
-	if reviews != 4 || repairs != 3 {
-		t.Fatalf("reviews = %d, repairs = %d; want 4 and 3 (selfReviewMaxRounds caps the loop)", reviews, repairs)
+	if reviews != 2 || repairs != 1 {
+		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1 (selfReviewMaxRounds caps the loop)", reviews, repairs)
 	}
-	if !out.Applied || out.Rounds != 3 || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
+	if !out.Applied || out.Rounds != 1 || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
 		t.Fatalf("outcome = %+v", out)
 	}
 }
@@ -258,19 +261,19 @@ func TestSelfReviewMarkdown(t *testing.T) {
 	fixed := selfReviewMarkdown(zh, 5, selfReviewOutcome{
 		Attempted: true,
 		Applied:   true,
-		Rounds:    2,
+		Rounds:    1,
 		FinalOK:   true,
 		ChecksOK:  true,
 		Final:     reviewResult{Verdict: "approve", Summary: "已补上超时。"},
 	})
-	if !strings.Contains(fixed, "已自动修复 2 轮") || !strings.Contains(fixed, "已补上超时。") {
+	if !strings.Contains(fixed, "已自动修复 1 轮") || !strings.Contains(fixed, "已补上超时。") {
 		t.Errorf("fixed section = %q", fixed)
 	}
 
 	remaining := selfReviewMarkdown(zh, 5, selfReviewOutcome{
 		Attempted: true,
 		Applied:   true,
-		Rounds:    3,
+		Rounds:    1,
 		FinalOK:   true,
 		ChecksOK:  true,
 		Final: reviewResult{
@@ -279,7 +282,7 @@ func TestSelfReviewMarkdown(t *testing.T) {
 			Findings: []reviewFinding{{Path: "a.go", Line: 7, Body: "line one\nline two"}},
 		},
 	})
-	for _, want := range []string{"自动修复 3 轮后仍有未解决的意见", "`a.go:7`", "line one line two", "仍有一处竞态。"} {
+	for _, want := range []string{"自动修复 1 轮后仍有未解决的意见", "`a.go:7`", "line one line two", "仍有一处竞态。"} {
 		if !strings.Contains(remaining, want) {
 			t.Errorf("remaining section missing %q:\n%s", want, remaining)
 		}
@@ -428,26 +431,25 @@ func TestDoImplementSelfReview(t *testing.T) {
 			wantBody:   []string{"## 自检", "没有发现问题", "改动符合计划。"},
 		},
 		{
-			name:       "findings are repaired until the re-check approves",
+			name:       "findings are repaired and the re-check approves",
 			autoReview: true,
 			reviewJSON: []string{
 				`{"verdict":"request_changes","summary":"缺少超时。","comments":[{"path":"fix.txt","line":1,"body":"没有超时"}]}`,
-				`{"verdict":"request_changes","summary":"还没修好。","comments":[{"path":"fix.txt","line":2,"body":"仍没有超时"}]}`,
 				`{"verdict":"approve","summary":"已补上超时。"}`,
 			},
-			wantReview: 3,
-			wantRepair: 2,
-			wantBody:   []string{"## 自检", "已自动修复 2 轮", "已补上超时。"},
+			wantReview: 2,
+			wantRepair: 1,
+			wantBody:   []string{"## 自检", "已自动修复 1 轮", "已补上超时。"},
 		},
 		{
-			name:       "persistent findings stop after three repair rounds",
+			name:       "persistent findings stop after one repair round",
 			autoReview: true,
 			reviewJSON: []string{
 				`{"verdict":"request_changes","summary":"一直没修好。","comments":[{"path":"fix.txt","line":1,"body":"没有超时"}]}`,
 			},
-			wantReview: 4,
-			wantRepair: 3,
-			wantBody:   []string{"## 自检", "自动修复 3 轮后仍有未解决的意见", "一直没修好。", "`fix.txt:1`", "没有超时"},
+			wantReview: 2,
+			wantRepair: 1,
+			wantBody:   []string{"## 自检", "自动修复 1 轮后仍有未解决的意见", "一直没修好。", "`fix.txt:1`", "没有超时"},
 		},
 		{
 			name:       "a missing review.json still opens the PR",

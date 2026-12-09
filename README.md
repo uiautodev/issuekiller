@@ -13,27 +13,31 @@ squash-merge them, driven entirely from issue comments.
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "15px"}, "flowchart": {"nodeSpacing": 64, "rankSpacing": 56}}}%%
 flowchart LR
-    A(["Issue @agent"]) --> B("Plan comment")
+    A(["Issue @agent"]) --> Q{"enhancement or vague?"}
+    Q -- "yes" --> B("Plan comment")
     B -- "lgtm / 👍" --> C("Implement + checks")
     C --> D("PR open")
     D -. "feedback" .-> C
     D -- "merge / 👍" --> E{"CI"}
     E -- "green" --> F("Squash merge")
+    Q -- "no" --> C
 
     classDef trigger fill:#1d4ed8,stroke:#1e40af,color:#ffffff
+    classDef decide fill:#475569,stroke:#334155,color:#ffffff
     classDef plan fill:#6d28d9,stroke:#5b21b6,color:#ffffff
     classDef work fill:#0e7490,stroke:#155e75,color:#ffffff
     classDef ci fill:#b45309,stroke:#92400e,color:#ffffff
     classDef done fill:#15803d,stroke:#166534,color:#ffffff
 
     class A trigger
+    class Q decide
     class B plan
     class C,D work
     class E ci
     class F done
 
-    %% the dashed back edge (4th declared link) is the feedback loop
-    linkStyle 3 stroke:#e11d48,stroke-width:1.5px
+    %% the dashed back edge (5th declared link) is the feedback loop
+    linkStyle 4 stroke:#e11d48,stroke-width:1.5px
 ```
 
 Failing checks are repaired automatically; only an exhausted budget parks the
@@ -41,9 +45,11 @@ issue as `blocked`. Closing it cancels the task and closes the PR; reopening a
 cancelled issue starts fresh planning, even if an older plan exists, and
 forgets the closed PR.
 
-With the default `mode: auto`, the agent triages each issue and a clear request
-skips the plan comment and goes straight to implementation; `mode: plan` always
-posts the plan, `mode: build` always skips it. See the
+With the default `mode: auto`, a non-`bug` issue is implemented straight away:
+the agent triages it and only a request that is too vague to start, or one that
+explicitly asks for a plan, gets a plan comment first. In `auto`, an issue
+labelled `enhancement` always plans; `mode: plan` always posts the plan and
+`mode: build` never does. See the
 [configuration reference](DEPLOY.md#41-configuration-reference).
 
 ## What it solves
@@ -59,12 +65,12 @@ posts the plan, `mode: build` always skips it. See the
 
 ## What it does
 
-- **Plan when it helps.** With the default `mode: auto` the agent triages each
-  issue: a clear or simple request goes straight to implementation, while a
-  vague one, one with several reasonable implementations, or one that explicitly
-  asks to plan first gets a plan comment you approve. `mode: plan` always
-  plans, `mode: build` always implements. Issues labelled `bug` always skip the
-  plan: reproduce, fix, add a regression test.
+- **Plan only when it helps.** With the default `mode: auto` an issue goes
+  straight to implementation; the agent triages it and keeps the plan only when
+  the request is too vague to start or someone explicitly asks to plan first. In
+  `auto`, an `enhancement` label always gets a plan comment you approve; `mode:
+  plan` always plans and `mode: build` always implements. Issues labelled `bug`
+  always skip the plan: reproduce, fix, add a regression test.
 - **One worktree per issue.** Its own branch and bot-authored commits, so your
   working clone is never touched; a restart resumes it.
 - **Cleans up after itself.** Finishing or cancelling a task removes its
@@ -87,9 +93,9 @@ posts the plan, `mode: build` always skips it. See the
   `blocked`, and the failure notice is posted even if the lifecycle label cannot
   be written. Before a PR opens, a read-only
   self-review of the branch runs in a fresh agent session; findings it raises
-  are fixed automatically — up to 3 rounds, each re-reviewed before the next and
-  announced with a short progress comment on the issue — and the PR body says
-  how many rounds ran and what is left over.
+  are fixed automatically in one repair round, then re-reviewed and announced
+  with a short progress comment on the issue — and the PR body says how many
+  rounds ran and what is left over.
   A restart also resumes merges interrupted after they enter the `merging` phase
   (once per PR per daemon run), including merges started with 👍.
 - **Driven by one comment.** Approve, change a PR, resolve conflicts, merge or

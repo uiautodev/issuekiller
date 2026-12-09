@@ -271,14 +271,18 @@ back to English while the agent still writes in the chosen language.
 
 | value | behaviour |
 | --- | --- |
+| `auto` (default) | implement by default: the coding agent triages the issue and only a request too vague to start, one that explicitly asks to plan first, or one labelled `enhancement` gets a plan comment |
 | `plan` | always post a plan comment and wait for approval |
 | `build` | implement immediately, without a plan comment |
-| `auto` (default) | the coding agent triages the issue: a detailed or simple request goes straight to implementation, a vague one, one with several reasonable implementations, or one that explicitly asks to plan first gets a plan comment |
 
-Triage is read-only and uses `planTimeoutMin`. A failed or unreadable triage
-falls back to the plan, so an issue never gets stuck; in `auto` an explicit
-“先 plan” / “plan first” comment also forces the plan. Unknown values are
-rejected when the config loads. `bug`-labelled issues always skip the plan.
+Triage is read-only and uses `planTimeoutMin`. In `auto` the `enhancement`
+label forces the plan without spending a triage run, and a “先 plan” / “plan
+first” comment does the same. The label is read when the first stage starts;
+adding it to a task that is already implementing does not move it back to
+planning. A failed or unreadable triage builds directly instead of waiting for
+an approval nobody asked for, so an issue never gets stuck. Unknown values are
+rejected when the config loads. `bug`-labelled issues always skip the plan and
+win over `enhancement`.
 
 Per-repo overrides: the `repos` object form can set `codingAgent`, `model`,
 `approvers`, `worktreeRoot`, `language`, `mode`, `autoReview`, or a `release`
@@ -326,11 +330,11 @@ The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to
 the implementation session, fixed, re-checked and committed; that repair loop
-runs at most 3 rounds (`selfReviewMaxRounds`) and stops as soon as a re-check
+runs at most 1 round (`selfReviewMaxRounds`) and stops as soon as a re-check
 approves. Each round posts a short progress note on the issue thread, so the
 owner can tell the self-check is working before the PR exists. Budget for the
-worst case: 4 self-reviews (each `planTimeoutMin`) plus
-3 repair rounds, and every repair reruns `runChecksWithFixes`, which may add up
+worst case: 2 self-reviews (each `planTimeoutMin`) plus
+1 repair round, and every repair reruns `runChecksWithFixes`, which may add up
 to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
 therefore occupy the implement worker for hours; the `implementParallel` worker
 count is what keeps such an issue from stalling the rest of the queue. The PR

@@ -515,7 +515,8 @@ var planFirstRe = regexp.MustCompile(`(?i)(先\s*(做|出|写|给|看|过)?\s*(�
 
 // explicitPlanRequest reports whether a human comment asks for a plan first.
 // It keeps auto mode deterministic when the requester already said what they
-// want instead of spending an agent run on triage.
+// want instead of spending an agent run on triage. The triage runs otherwise:
+// only an explicit request or a too-vague issue keeps the plan.
 func explicitPlanRequest(comments []Comment) bool {
 	for _, comment := range comments {
 		if isAgentComment(comment.Body) {
@@ -531,7 +532,7 @@ func explicitPlanRequest(comments []Comment) bool {
 // parseTriageVerdict normalizes the agent's answer. The prompt demands one word
 // on the first line; Markdown decoration and trailing punctuation are tolerated
 // so a chatty reply still routes, while anything unexpected stays unknown and
-// falls back to planning.
+// builds directly.
 func parseTriageVerdict(text string) (string, bool) {
 	for _, line := range strings.Split(stripFences(text), "\n") {
 		line = strings.TrimSpace(line)
@@ -551,22 +552,24 @@ func parseTriageVerdict(text string) (string, bool) {
 }
 
 // shouldBuildDirectly runs the read-only auto-mode triage: true means the issue
-// is clear enough to implement without a plan comment. Every failure returns
-// false so a broken or unreadable triage falls back to the approval gate
-// instead of parking the issue.
-func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) bool {
+// is clear enough to implement without a plan comment, with a short reason for
+// the log. Only a triage that explicitly answers `plan` (or a human comment
+// asking to plan first) keeps the approval gate. A failed or unreadable triage
+// builds directly, but a failure to read the comments keeps the plan: without
+// them an explicit "plan first" request could be missed.
+func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) (bool, string) {
 	number := issue.Number
 	if issueCancelled(app, number) {
-		return false
+		return false, ""
 	}
 	comments, err := app.GH.ListComments(ctx, app.Repo.FullName, number)
 	if err != nil {
-		app.Log.Warn("triage %s#%d: list comments: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d: list comments: %v; planning to keep an explicit request", app.Repo.FullName, number, err)
+		return false, ""
 	}
 	if explicitPlanRequest(comments) {
 		app.Log.Info("triage %s#%d: a comment asks for a plan first", app.Repo.FullName, number)
-		return false
+		return false, ""
 	}
 	prompt, err := renderPrompt("triage", map[string]string{
 		"REPO":     app.Repo.FullName,
@@ -576,25 +579,25 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 		"COMMENTS": commentsBlock(comments),
 	})
 	if err != nil {
-		app.Log.Warn("triage %s#%d: render prompt: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d: render prompt: %v; building directly", app.Repo.FullName, number, err)
+		return true, "triage could not run"
 	}
 	if err := fetchBase(ctx, app.Local); err != nil {
-		app.Log.Warn("triage %s#%d: fetch base: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d: fetch base: %v; building directly", app.Repo.FullName, number, err)
+		return true, "triage could not run"
 	}
 	dir, err := createDetachedWorktree(ctx, app.Local, fmt.Sprintf("%s-%d-%s", app.Repo.Name, number, shortID(trigger.Key)))
 	if err != nil {
-		app.Log.Warn("triage %s#%d: create worktree: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d: create worktree: %v; building directly", app.Repo.FullName, number, err)
+		return true, "triage could not run"
 	}
 	defer removeWorktree(ctx, app.Local, dir, true)
 
 	runDir := runDirFor(app, number)
 	runner, err := runnerFor(app.Repo.CodingAgent)
 	if err != nil {
-		app.Log.Warn("triage %s#%d: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d: %v; building directly", app.Repo.FullName, number, err)
+		return true, "triage could not run"
 	}
 	result, err := runner.Run(ctx, RunnerOptions{
 		Cwd:     dir,
@@ -609,16 +612,19 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	// Triage never runs again: remove its session even when the verdict failed.
 	cleanSession(ctx, app, result.SessionID)
 	if err != nil {
-		app.Log.Warn("triage %s#%d failed: %v", app.Repo.FullName, number, err)
-		return false
+		app.Log.Warn("triage %s#%d failed: %v; building directly", app.Repo.FullName, number, err)
+		return true, "triage failed"
 	}
 	verdict, ok := parseTriageVerdict(result.Text)
 	if !ok {
-		app.Log.Warn("triage %s#%d: unreadable answer %q; planning", app.Repo.FullName, number, sanitize(tailString(result.Text, 2)))
-		return false
+		app.Log.Warn("triage %s#%d: unreadable answer %q; building directly", app.Repo.FullName, number, sanitize(tailString(result.Text, 2)))
+		return true, "triage answer unreadable"
 	}
 	app.Log.Info("triage %s#%d: %s", app.Repo.FullName, number, verdict)
-	return verdict == triageBuild
+	if verdict == triageBuild {
+		return true, "triage chose build"
+	}
+	return false, ""
 }
 
 func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunner, sessionID, worktree, runDir string, onSession func(string)) ([]CheckResult, bool) {
@@ -1794,6 +1800,8 @@ type selfReviewSteps struct {
 	// repair applies the findings in the implement session, reruns the checks
 	// and commits the result.
 	repair func(ctx context.Context, instructions string) ([]CheckResult, bool, error)
+	// maxRounds overrides selfReviewMaxRounds in tests; zero keeps the real cap.
+	maxRounds int
 }
 
 // selfReviewNeedsFix reports whether the self-check asks for a repair round:
@@ -1804,8 +1812,11 @@ func selfReviewNeedsFix(review reviewResult) bool {
 
 // selfReviewMaxRounds caps the automatic repair rounds before a PR opens. It is
 // deliberately not tied to maxFixRounds: those rounds repair failing checks,
-// while these repair review findings, which often take more than one pass.
-const selfReviewMaxRounds = 3
+// while these repair review findings. One round keeps a normal issue to a
+// self-review, one repair and a confirming re-review; a branch that still has
+// findings after that goes to the approver with them listed instead of spending
+// more agent sessions.
+const selfReviewMaxRounds = 1
 
 // runSelfReview runs the pre-PR self-check with up to selfReviewMaxRounds
 // repair rounds: each round applies the findings, reruns the checks and reviews
@@ -1813,6 +1824,10 @@ const selfReviewMaxRounds = 3
 // review that fails to produce review.json only sets Missing: the self-check is
 // a quality gate, not a task, so it must never keep the PR from being opened.
 func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome {
+	maxRounds := steps.maxRounds
+	if maxRounds <= 0 {
+		maxRounds = selfReviewMaxRounds
+	}
 	out := selfReviewOutcome{Attempted: true, ChecksOK: true, FinalOK: true}
 	review, ok := steps.review(ctx)
 	if !ok {
@@ -1821,7 +1836,7 @@ func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome
 		return out
 	}
 	out.Final = review
-	for out.Rounds < selfReviewMaxRounds && selfReviewNeedsFix(out.Final) {
+	for out.Rounds < maxRounds && selfReviewNeedsFix(out.Final) {
 		out.Applied = true
 		out.Rounds++
 		checks, checksOK, err := steps.repair(ctx, selfReviewInstructions(out.Final))
