@@ -77,6 +77,13 @@ func isNetworkFailure(err error) bool {
 	if errors.As(err, &urlErr) {
 		return true
 	}
+	// net.Error also matches context.DeadlineExceeded (and os deadline
+	// errors), so a job deadline wrapped by a future call site would look like
+	// an outage. A real HTTP timeout is a *url.Error and was already accepted
+	// above.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true

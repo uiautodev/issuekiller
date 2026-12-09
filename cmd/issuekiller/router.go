@@ -645,14 +645,17 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	}
 	st := r.store.Issue(fullName, number)
 	statusID := st.StatusCommentID
-	if statusID == 0 && st.Phase == "blocked" && st.NetworkRetryStage == "" {
+	if statusID == 0 && st.Phase == "blocked" && st.NetworkRetryStage == "" && !st.BlockNoticePending {
 		statusID = r.latestStatusCommentID(ctx, app, number)
 	}
 	// An armed network retry leaves the row blocked without a status comment on
 	// purpose: the newest bot comment is the plan the owner already approved,
 	// and a 👍 on it would restart the work immediately, bypassing both the
-	// backoff and the attempt budget. The poll applies the same guard, but the
-	// reaction webhook is not always paired with a poll before it acts.
+	// backoff and the attempt budget. A notice still owed (the comment write
+	// failed) has the same problem: adopting the plan would restart the work
+	// and the retry scan would then drop the debt. The poll applies the same
+	// guard, but the reaction webhook is not always paired with a poll before
+	// it acts.
 	if st.NetworkRetryStage == "" && statusID != 0 && statusID == commentID {
 		if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
 			r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
@@ -1077,8 +1080,9 @@ func (r *Router) repostBlockNotice(ctx context.Context, app *AppContext, number 
 // when the label write fails: a 403, or a 422 when EnsureLabels could not
 // create agent:awaiting-approval, must not hide the failure from the owner.
 // The stored StatusCommentID dedupes a repost after a label-only failure, and a
-// 4xx label response is not retried forever: the comment is all the owner can
-// act on until the label permission is fixed.
+// 4xx response is not retried forever: a rejected label or comment stays
+// rejected until the permission or issue state is fixed, so the poll stops
+// instead of posting again every 30 s.
 func finishBlockNotice(ctx context.Context, app *AppContext, number int, body string) bool {
 	labelErr := app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 	var commentErr error
@@ -1086,7 +1090,8 @@ func finishBlockNotice(ctx context.Context, app *AppContext, number int, body st
 		commentErr = postStatusComment(ctx, app, number, body)
 	}
 	retryLabel := labelErr != nil && !isClientError(labelErr)
-	if retryLabel || commentErr != nil {
+	retryComment := commentErr != nil && !isClientError(commentErr)
+	if retryLabel || retryComment {
 		markBlockNoticePending(app, number)
 	} else {
 		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
@@ -1683,10 +1688,11 @@ func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 		// A network retry deliberately leaves the blocked row without a status
 		// comment. Adopting the newest bot comment here would find the plan the
 		// owner already approved and restart the work immediately, bypassing
-		// both the backoff and the attempt budget.
+		// both the backoff and the attempt budget. A notice still owed has the
+		// same problem, so it must not resurrect the plan either.
 		if st.Phase == "blocked" && st.NetworkRetryStage == "" {
 			statusID := st.StatusCommentID
-			if statusID == 0 {
+			if statusID == 0 && !st.BlockNoticePending {
 				statusID = r.latestStatusCommentID(ctx, app, number)
 				if statusID != 0 {
 					app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {

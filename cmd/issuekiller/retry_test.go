@@ -26,6 +26,16 @@ func TestIsNetworkFailure(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "a real HTTP timeout is still an outage",
+			err:  &url.Error{Op: "Get", URL: "https://api.github.com/user", Err: context.DeadlineExceeded},
+			want: true,
+		},
+		{
+			name: "a wrapped job deadline is not an outage",
+			err:  fmt.Errorf("plan failed: %w", context.DeadlineExceeded),
+			want: false,
+		},
+		{
 			name: "opencode provider event",
 			err:  errors.New("plan failed: coding agent exited 1 (no stderr): ETIMEDOUT: Unable to connect. Is the computer able to access the url?"),
 			want: true,
@@ -145,21 +155,26 @@ func TestNetworkRetryDue(t *testing.T) {
 // blockedAPI is a fake GitHub issue that tracks the two lifecycle labels and
 // the posted comments, so a test can assert what the owner would actually see.
 type blockedAPI struct {
-	mu          sync.Mutex
-	labels      []string
-	comments    []string
-	failAll     bool
-	labelStatus int
+	mu            sync.Mutex
+	labels        []string
+	comments      []string
+	failAll       bool
+	labelStatus   int
+	commentStatus int
 }
 
 func (b *blockedAPI) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.failAll || (b.labelStatus != 0 && strings.Contains(r.URL.Path, "/labels")) {
+		failComment := b.commentStatus != 0 && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments")
+		if b.failAll || (b.labelStatus != 0 && strings.Contains(r.URL.Path, "/labels")) || failComment {
 			// 4xx instead of a 5xx by default: the client retries transient
 			// server errors with a backoff, which would only slow the test down.
 			status := b.labelStatus
+			if failComment {
+				status = b.commentStatus
+			}
 			if b.failAll {
 				status = http.StatusBadRequest
 			}
@@ -217,6 +232,12 @@ func (b *blockedAPI) setFailLabels(status int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.labelStatus = status
+}
+
+func (b *blockedAPI) setFailComments(status int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.commentStatus = status
 }
 
 func newBlockedTestApp(t *testing.T) (*blockedAPI, *AppContext) {
@@ -326,8 +347,8 @@ func TestBlockIssueStillPostsTheFailureNotice(t *testing.T) {
 
 func TestBlockIssueKeepsTheNoticeDebtWhenTheAPIIsDown(t *testing.T) {
 	fixture, app := newBlockedTestApp(t)
-	fixture.setFailAll(true)
 	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.Phase = "implementing" })
+	fixture.setFailComments(http.StatusBadGateway)
 
 	blockIssue(context.Background(), app, 5, errors.New("implement failed: coding agent exited 1 (no stderr): tests failed"))
 
@@ -341,6 +362,38 @@ func TestBlockIssueKeepsTheNoticeDebtWhenTheAPIIsDown(t *testing.T) {
 	_, comments := fixture.snapshot()
 	if len(comments) != 0 {
 		t.Fatalf("posted %d comments through a dead API, want none", len(comments))
+	}
+}
+
+// A permanent 4xx on POST /comments is not retried by the poll: a 403 after a
+// token change, a 404/410 for a deleted issue or a 422 for a locked one never
+// delivers the notice, so the debt must not survive the first scan.
+func TestBlockIssueDoesNotRetryAPermanentlyRejectedNotice(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.Phase = "implementing" })
+	fixture.setFailComments(http.StatusForbidden)
+
+	blockIssue(context.Background(), app, 5, errors.New("implement failed: coding agent exited 1 (no stderr): tests failed"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" {
+		t.Fatalf("Phase = %q, want blocked", st.Phase)
+	}
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending = true, want a rejected notice left alone")
+	}
+	labels, _ := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, want %s", labels, awaitingLabel)
+	}
+
+	// Even once the API accepts comments again, the poll must not post a notice
+	// that the owner never had a chance to answer during the rejection.
+	fixture.setFailComments(0)
+	router := newBlockedTestRouter(app.Store, app)
+	router.retryNetworkBlocked(context.Background(), app)
+	if _, comments := fixture.snapshot(); len(comments) != 0 {
+		t.Fatalf("posted %d comments through the poll, want a rejected notice not retried", len(comments))
 	}
 }
 
@@ -428,7 +481,7 @@ func TestRepostBlockNoticeKeepsTheDebtUntilItLands(t *testing.T) {
 		st.BlockedReason = "plan failed: ETIMEDOUT: Unable to connect"
 		st.BlockNoticePending = true
 	})
-	fixture.setFailAll(true)
+	fixture.setFailComments(http.StatusBadGateway)
 	router := newBlockedTestRouter(app.Store, app)
 
 	router.retryNetworkBlocked(context.Background(), app)
@@ -436,7 +489,7 @@ func TestRepostBlockNoticeKeepsTheDebtUntilItLands(t *testing.T) {
 		t.Fatal("BlockNoticePending cleared although the repost failed")
 	}
 
-	fixture.setFailAll(false)
+	fixture.setFailComments(0)
 	router.retryNetworkBlocked(context.Background(), app)
 	st := app.Store.Issue("acme/app", 5)
 	if st.BlockNoticePending {

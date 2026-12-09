@@ -207,10 +207,10 @@ invitation the API refused; the poll reposts it), `NetworkRetryStage`/
 `NetworkRetries`/`NetworkRetryAt` (a plan or first implementation a network
 outage interrupted; the poll resumes it with a bounded backoff),
 `BlockNoticePending` (the API refused the failure label or comment; the poll
-reposts them; a 4xx label error is not retried forever, because the comment is
-posted regardless; both sets of retry fields are cleared when the stage succeeds
-or parks itself outside the network path), `Checks`, `Screenshots`,
-`BlockedReason`,
+reposts them; a 4xx label or comment error is not retried forever, because a
+rejected request never delivers the notice; both sets of retry fields are
+cleared when the stage succeeds or parks itself outside the network path),
+`Checks`, `Screenshots`, `BlockedReason`,
 `ProcessedComments`/`ProcessedFeedback`, `MergedAt`/`CancelledAt`,
 `ReviewedSHA` (the PR head an automatic review already covered; a pull
 request tracked only for review keeps phase empty — it is not an issue),
@@ -409,10 +409,14 @@ Other rules:
   review check runs for any tracked issue with a stored `ReviewCommentID`.
   While `NetworkRetryStage` is set, the blocked-status branch is skipped: the
   row has no status comment on purpose, and adopting the newest bot comment
-  would find the approved plan and bypass the backoff and attempt budget.
+  would find the approved plan and bypass the backoff and attempt budget. A
+  `BlockNoticePending` debt also skips the adoption when there is no stored
+  status id, because the newest comment is still that plan and restarting the
+  work would drop the notice. A stored `StatusCommentID` (a notice that landed
+  but whose label failed) is still a valid retry target.
   `HandleReaction` applies the same guard: the reaction webhook can arrive
   before the next poll, and the stored status id may also be stale, so neither
-  path may consume a 👍 while the retry is armed.
+  path may consume a 👍 while the retry is armed or a notice is owed.
   `checkReactions`, `checkPRFeedback`, `retryBlockedCI`, `repostMergePrompt` and
   `retryNetworkBlocked` walk `Store.IssueNumbers` instead of listing every open
   issue: with 7 repos the
@@ -918,6 +922,9 @@ stay exempt: for them a long generation looks exactly like a hang.
 connectivity failure (`isNetworkFailure`: typed `url.Error`/`net.Error`/
 `DNSError`, the syscall errnos, and the markers the CLIs print such as
 `ETIMEDOUT`, `Unable to connect` or `no such host`) from a failure of the work.
+A wrapped `context.DeadlineExceeded` is checked after `*url.Error` and before
+`net.Error`, so the job deadline is never mistaken for an outage while a real
+HTTP timeout still retries.
 Only the two long first-pass stages qualify: `planning` resumes the plan and
 `implementing` without a PR resumes the implementation; a revise carries
 feedback that lives only in the trigger, and a merge has a PR that
@@ -948,8 +955,9 @@ the state and the label disagreed, and nothing was retried (#88). The comment
 is posted even when the label write fails: a 403, or a 422 when `EnsureLabels`
 could not create `agent:awaiting-approval`, must not hide the failure from the
 owner. A stored `StatusCommentID` makes a repost retry only the missing label
-instead of duplicating the comment, and a 4xx label error is treated as
-permanent so the poll does not repeat it forever.
+instead of duplicating the comment. A 4xx label or comment response is treated
+as permanent so the poll does not repeat it every 30 s forever: a rejected
+request will never deliver the notice by retrying it.
 
 ## 14. Config
 
@@ -1268,10 +1276,10 @@ keeps tests quiet. Notable coverage:
 | `approve_phase_test.go` | 👍 and merge move the phase as soon as they are accepted |
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
 | `reactions_test.go` | polled 👍 on the review prompt (approver only, consumed once) |
-| `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries, and an armed network retry is not bypassed by the approved plan's 👍 through either the poll or the reaction webhook |
+| `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries, an armed network retry is not bypassed by the approved plan's 👍 through either the poll or the reaction webhook, and neither path adopts the plan while a failure notice is still owed |
 | `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age, and a reviewed row is dropped by the poll and by the startup scan once its PR is closed while an unlisted row is kept |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
-| `retry_test.go` | network-failure classification (typed errors, CLI markers, cancellation and stage timeout excluded), the capped backoff, the plan/work-only and replayable-step rules, `blockIssue` arming a retry with `agent:working` and no comment vs. posting the notice for a real failure, the `BlockNoticePending` debt when the API is down, the notice still posted when the label write is rejected, a label-only retry that does not duplicate the comment, the retry scan spinning up and backing off, leaving a running retry's counters alone, stopping at the budget, dropping stale bookkeeping, and clearing the retry when a job parks on failed checks or a CI block |
+| `retry_test.go` | network-failure classification (typed errors, CLI markers, cancellation, a wrapped job deadline and stage timeout excluded, a real HTTP timeout retried), the capped backoff, the plan/work-only and replayable-step rules, `blockIssue` arming a retry with `agent:working` and no comment vs. posting the notice for a real failure, the `BlockNoticePending` debt when the comment write fails transiently vs. a permanent 4xx left alone, the notice still posted when the label write is rejected, a label-only retry that does not duplicate the comment, the retry scan spinning up and backing off, leaving a running retry's counters alone, stopping at the budget, dropping stale bookkeeping, and clearing the retry when a job parks on failed checks or a CI block |
 | `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label; a merge prompt the settle could not post is remembered and the poll reposts it once, clearing the debt |
 | `gh_test.go` | label transitions and GitHub helpers, `transientGitHubError` (network and 5xx retried, 401/403 and a missing token not), `retryStartup` stopping at a rejected credential |
 | `release_test.go` | version tag parsing, bump rules, commit classification, due check (calendar days and configured time), slot wake-up time (vs. the hourly cap), time parsing/defaults, release request body, disabled/not-due/no-commit skips |
@@ -1340,7 +1348,8 @@ green unit check does not cover the UI; skipping this step is not allowed.
   repeating landed work; the row keeps `agent:working` until the budget is
   spent, and any label or notice the API refused stays owed in
   `BlockNoticePending` for the poll (the comment is posted even when the label
-  is rejected). A retry that succeeds or parks itself clears that bookkeeping,
+  is rejected, and a 4xx label or comment response is permanent, not retried
+  forever). A retry that succeeds or parks itself clears that bookkeeping,
   so only a real network failure is resumed.
 - A prompt placeholder (`{{NAME}}`) must exist in the prompt and be provided by
   the caller, or the agent sees the raw token.
