@@ -102,9 +102,15 @@ func TestNetworkRetryStageOnlyCoversTheFirstPass(t *testing.T) {
 	}{
 		{"planning resumes the plan", IssueState{Phase: "planning"}, network, "plan"},
 		{"first implementation resumes the work", IssueState{Phase: "implementing"}, network, "work"},
+		{"a fetch before the work is resumed", IssueState{Phase: "implementing"}, errors.New("fetch base: git fetch failed: Failed to connect"), "work"},
 		{"a revision already has a PR", IssueState{Phase: "implementing", PRNumber: 7}, network, ""},
 		{"an open PR belongs to the CI scans", IssueState{Phase: "pr_open", PRNumber: 7}, network, ""},
 		{"a real failure is not resumed", IssueState{Phase: "planning"}, errors.New("plan is empty"), ""},
+		{"a push after the implementation is not redone", IssueState{Phase: "implementing"}, errors.New("push: Failed to connect to github.com"), ""},
+		{"a failed PR creation is not redone", IssueState{Phase: "implementing"}, errors.New("create PR: dial tcp: i/o timeout"), ""},
+		{"a commit failure is not redone", IssueState{Phase: "implementing"}, errors.New("commit: unable to connect"), ""},
+		{"a self-review repair failure is not redone", IssueState{Phase: "implementing"}, errors.New("self-review repair: Failed to connect"), ""},
+		{"a failed plan post is not redone", IssueState{Phase: "planning"}, errors.New("post plan: Failed to connect"), ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,20 +145,25 @@ func TestNetworkRetryDue(t *testing.T) {
 // blockedAPI is a fake GitHub issue that tracks the two lifecycle labels and
 // the posted comments, so a test can assert what the owner would actually see.
 type blockedAPI struct {
-	mu       sync.Mutex
-	labels   []string
-	comments []string
-	failAll  bool
+	mu          sync.Mutex
+	labels      []string
+	comments    []string
+	failAll     bool
+	labelStatus int
 }
 
 func (b *blockedAPI) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.failAll {
-			// 400 instead of a 5xx: the client retries transient server errors
-			// with a backoff, which would only slow the test down.
-			w.WriteHeader(http.StatusBadRequest)
+		if b.failAll || (b.labelStatus != 0 && strings.Contains(r.URL.Path, "/labels")) {
+			// 4xx instead of a 5xx by default: the client retries transient
+			// server errors with a backoff, which would only slow the test down.
+			status := b.labelStatus
+			if b.failAll {
+				status = http.StatusBadRequest
+			}
+			w.WriteHeader(status)
 			return
 		}
 		switch {
@@ -200,6 +211,12 @@ func (b *blockedAPI) setFailAll(fail bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.failAll = fail
+}
+
+func (b *blockedAPI) setFailLabels(status int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.labelStatus = status
 }
 
 func newBlockedTestApp(t *testing.T) (*blockedAPI, *AppContext) {
@@ -324,6 +341,83 @@ func TestBlockIssueKeepsTheNoticeDebtWhenTheAPIIsDown(t *testing.T) {
 	_, comments := fixture.snapshot()
 	if len(comments) != 0 {
 		t.Fatalf("posted %d comments through a dead API, want none", len(comments))
+	}
+}
+
+// A rejected label (403, or 422 when EnsureLabels could not create the label)
+// must not suppress the failure comment. The owner can act on the comment even
+// though the label stays wrong, and a permanent 4xx is not retried forever.
+func TestBlockIssuePostsTheNoticeWhenTheLabelWriteFails(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.Phase = "implementing" })
+	fixture.setFailLabels(http.StatusForbidden)
+
+	blockIssue(context.Background(), app, 5, errors.New("implement failed: coding agent exited 1 (no stderr): tests failed"))
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" {
+		t.Fatalf("Phase = %q, want blocked", st.Phase)
+	}
+	if st.StatusCommentID == 0 {
+		t.Fatal("StatusCommentID = 0, want the posted failure notice recorded")
+	}
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending = true, want a permanent label error left alone")
+	}
+	labels, comments := fixture.snapshot()
+	if hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, the fake API refused the label write", labels)
+	}
+	if len(comments) != 1 {
+		t.Fatalf("posted %d comments, want the failure notice despite the label error", len(comments))
+	}
+
+	router := newBlockedTestRouter(app.Store, app)
+	router.retryNetworkBlocked(context.Background(), app)
+	if _, again := fixture.snapshot(); len(again) != 1 {
+		t.Fatalf("posted %d comments after the notice landed, want 1", len(again))
+	}
+}
+
+// A transient label failure stays owed, but the notice itself is not posted a
+// second time: the poll retries only the missing label.
+func TestFinishBlockNoticeRetriesOnlyTheMissingLabel(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.BlockedReason = "implement failed: tests failed"
+	})
+	fixture.setFailLabels(http.StatusBadGateway)
+
+	if finishBlockNotice(context.Background(), app, 5, "failure") {
+		t.Fatal("finishBlockNotice reported success although the label write failed")
+	}
+	st := app.Store.Issue("acme/app", 5)
+	if !st.BlockNoticePending {
+		t.Fatal("BlockNoticePending = false, want the label retried by the poll")
+	}
+	if st.StatusCommentID == 0 {
+		t.Fatal("StatusCommentID = 0, want the landed comment remembered")
+	}
+	_, comments := fixture.snapshot()
+	if len(comments) != 1 {
+		t.Fatalf("posted %d comments, want one", len(comments))
+	}
+
+	fixture.setFailLabels(0)
+	router := newBlockedTestRouter(app.Store, app)
+	router.retryNetworkBlocked(context.Background(), app)
+
+	st = app.Store.Issue("acme/app", 5)
+	if st.BlockNoticePending {
+		t.Fatal("BlockNoticePending stayed set after the label landed")
+	}
+	labels, again := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) {
+		t.Fatalf("labels = %v, want %s after the retry", labels, awaitingLabel)
+	}
+	if len(again) != 1 {
+		t.Fatalf("posted %d comments after the label retry, want no duplicate", len(again))
 	}
 }
 
@@ -463,6 +557,36 @@ func TestRetryNetworkBlockedDropsStaleBookkeeping(t *testing.T) {
 	_, comments := fixture.snapshot()
 	if len(comments) != 0 {
 		t.Fatalf("posted %d comments for a task that moved on, want none", len(comments))
+	}
+}
+
+// A retry job moves the phase to planning/implementing before it runs, so the
+// poll must not treat that phase as "the retry bookkeeping is stale" while the
+// job still owns the key: clearing it resets the attempt budget to one on the
+// next failure.
+func TestRetryNetworkBlockedLeavesARunningRetryAlone(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	at := time.Now().Add(-time.Minute).Format(time.RFC3339)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "planning"
+		st.BlockedReason = "plan failed: ETIMEDOUT: Unable to connect"
+		st.NetworkRetryStage = "plan"
+		st.NetworkRetries = 2
+		st.NetworkRetryAt = at
+	})
+	router := newBlockedTestRouter(app.Store, app)
+	router.mu.Lock()
+	router.active["acme/app#5"] = true
+	router.mu.Unlock()
+
+	router.retryNetworkBlocked(context.Background(), app)
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.NetworkRetryStage != "plan" || st.NetworkRetries != 2 || st.NetworkRetryAt != at {
+		t.Fatalf("state = %+v, want the running retry's counters untouched", st)
+	}
+	if _, comments := fixture.snapshot(); len(comments) != 0 {
+		t.Fatalf("posted %d comments for a retry that is still running, want none", len(comments))
 	}
 }
 

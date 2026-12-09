@@ -3387,9 +3387,11 @@ func blockIssue(ctx context.Context, app *AppContext, number int, err error) {
 	app.Log.Error("job for %s#%d failed: %s", app.Repo.FullName, number, message)
 	st := app.Store.Issue(app.Repo.FullName, number)
 	if stage := networkRetryStage(st, err); stage != "" {
-		// The failure happened before the work did, so the poll can redo it
-		// once connectivity is back. Posting the notice now would usually fail
-		// the same way; the retry scan owns it (and the final label) instead.
+		// The failure happened before the stage produced its result, so the
+		// poll can redo it once connectivity is back. Posting the notice now
+		// would usually fail the same way; the retry scan owns it (and the
+		// final label) instead. Drop the old comment id: a notice from an
+		// earlier failure must not make the exhaustion notice look posted.
 		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
 			state.Phase = "blocked"
 			state.BlockedReason = message
@@ -3399,6 +3401,7 @@ func blockIssue(ctx context.Context, app *AppContext, number int, err error) {
 			}
 			state.NetworkRetryStage = stage
 			state.NetworkRetryAt = time.Now().UTC().Add(networkRetryDelay(state.NetworkRetries)).Format(time.RFC3339)
+			state.StatusCommentID = 0
 			// The retry supersedes any notice still owed from an earlier block:
 			// the scan posts a fresh one only if the budget runs out.
 			state.BlockNoticePending = false
@@ -3414,6 +3417,7 @@ func blockIssue(ctx context.Context, app *AppContext, number int, err error) {
 		state.NetworkRetryStage = ""
 		state.NetworkRetries = 0
 		state.NetworkRetryAt = ""
+		state.StatusCommentID = 0
 		state.BlockNoticePending = false
 	})
 	// The poll reposts whichever half failed: without the label and the comment

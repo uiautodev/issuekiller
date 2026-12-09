@@ -111,9 +111,13 @@ func isNetworkFailure(err error) bool {
 // and the approved plan, and both start idempotently (the plan worktree is
 // detached, the issue worktree is reused). A revise failure carries feedback
 // that lives only in the trigger, and a merge failure has a PR whose checks
-// retryBlockedCI already watches, so neither is reconstructed here.
+// retryBlockedCI already watches, so neither is reconstructed here. Steps that
+// run after the agent already changed the worktree are excluded as well: a
+// "push:" or "create PR:" outage would otherwise spend the attempt budget on
+// full implementation runs that start a fresh session and can add a second
+// round of changes.
 func networkRetryStage(st IssueState, err error) string {
-	if !isNetworkFailure(err) {
+	if !isNetworkFailure(err) || !networkRetryableStep(err) {
 		return ""
 	}
 	switch st.Phase {
@@ -125,6 +129,26 @@ func networkRetryStage(st IssueState, err error) string {
 		}
 	}
 	return ""
+}
+
+// networkRetryableStep reports whether the failed step may be replayed from the
+// top without repeating work that already landed. The agent, fetch and list
+// steps only read or rebuild their own state; commit, push, PR creation, the
+// self-review repair and posting the plan happen after the work.
+func networkRetryableStep(err error) bool {
+	text := strings.ToLower(err.Error())
+	for _, step := range []string{
+		"post plan:",
+		"self-review repair:",
+		"commit:",
+		"push:",
+		"create pr:",
+	} {
+		if strings.Contains(text, step) {
+			return false
+		}
+	}
+	return true
 }
 
 // networkRetryDue reports whether the backoff has elapsed. A missing or

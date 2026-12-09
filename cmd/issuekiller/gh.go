@@ -31,6 +31,14 @@ func isStatus(err error, status int) bool {
 	return ok && apiErr.Status == status
 }
 
+// isClientError reports whether err is a 4xx API response. Retrying those on a
+// timer does not help: a rejected credential or a missing label stays rejected
+// while the failure notice is what the owner needs to see.
+func isClientError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	return ok && apiErr.Status >= 400 && apiErr.Status < 500
+}
+
 type User struct {
 	Login string `json:"login"`
 	ID    int64  `json:"id"`

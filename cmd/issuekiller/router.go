@@ -641,10 +641,15 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	}
 	st := r.store.Issue(fullName, number)
 	statusID := st.StatusCommentID
-	if statusID == 0 && st.Phase == "blocked" {
+	if statusID == 0 && st.Phase == "blocked" && st.NetworkRetryStage == "" {
 		statusID = r.latestStatusCommentID(ctx, app, number)
 	}
-	if statusID != 0 && statusID == commentID {
+	// An armed network retry leaves the row blocked without a status comment on
+	// purpose: the newest bot comment is the plan the owner already approved,
+	// and a 👍 on it would restart the work immediately, bypassing both the
+	// backoff and the attempt budget. The poll applies the same guard, but the
+	// reaction webhook is not always paired with a poll before it acts.
+	if st.NetworkRetryStage == "" && statusID != 0 && statusID == commentID {
 		if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
 			r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
 			return
@@ -955,6 +960,14 @@ func (r *Router) retryNetworkBlocked(ctx context.Context, app *AppContext) {
 		if st.NetworkRetryStage == "" && !st.BlockNoticePending {
 			continue
 		}
+		key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
+		if r.jobPending(key) || r.jobPending(key+"#ci") {
+			// A retry job moves the phase to planning/implementing before it
+			// runs, so the phase check must not come first: clearing the armed
+			// retry while the job is alive would reset the attempt count when
+			// that same attempt fails and restart the budget from one.
+			continue
+		}
 		if st.Phase != "blocked" {
 			// A comment resumed the task, or it finished/cancelled: the retry
 			// bookkeeping belongs to the blocked phase only.
@@ -964,10 +977,6 @@ func (r *Router) retryNetworkBlocked(ctx context.Context, app *AppContext) {
 				state.NetworkRetryAt = ""
 				state.BlockNoticePending = false
 			})
-			continue
-		}
-		key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
-		if r.jobPending(key) || r.jobPending(key+"#ci") {
 			continue
 		}
 		switch {
@@ -1060,22 +1069,27 @@ func (r *Router) repostBlockNotice(ctx context.Context, app *AppContext, number 
 }
 
 // finishBlockNotice writes the label and the comment in the order the user
-// needs them and reports whether both landed. A failure leaves
-// BlockNoticePending set for the next poll; the caller must not post the
-// comment after a failed label, or the repost would duplicate it.
+// needs them and reports whether both landed. The comment is attempted even
+// when the label write fails: a 403, or a 422 when EnsureLabels could not
+// create agent:awaiting-approval, must not hide the failure from the owner.
+// The stored StatusCommentID dedupes a repost after a label-only failure, and a
+// 4xx label response is not retried forever: the comment is all the owner can
+// act on until the label permission is fixed.
 func finishBlockNotice(ctx context.Context, app *AppContext, number int, body string) bool {
-	if err := app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel); err != nil {
-		markBlockNoticePending(app, number)
-		return false
+	labelErr := app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
+	var commentErr error
+	if app.Store.Issue(app.Repo.FullName, number).StatusCommentID == 0 {
+		commentErr = postStatusComment(ctx, app, number, body)
 	}
-	if err := postStatusComment(ctx, app, number, body); err != nil {
+	retryLabel := labelErr != nil && !isClientError(labelErr)
+	if retryLabel || commentErr != nil {
 		markBlockNoticePending(app, number)
-		return false
+	} else {
+		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+			state.BlockNoticePending = false
+		})
 	}
-	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
-		state.BlockNoticePending = false
-	})
-	return true
+	return labelErr == nil && commentErr == nil
 }
 
 func markBlockNoticePending(app *AppContext, number int) {
