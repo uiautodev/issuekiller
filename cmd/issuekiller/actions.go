@@ -351,6 +351,7 @@ func doPlan(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) 
 		st.PRCommentID = 0
 		st.SessionID = result.SessionID
 		st.LastCommentID = lastComment
+		clearNetworkRetry(st)
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 	app.Log.Info("plan posted for %s#%d (comment %d)", app.Repo.FullName, number, posted.ID)
@@ -538,6 +539,7 @@ func reportCheckFailures(ctx context.Context, app *AppContext, number int, workt
 		state.BlockedReason = "checks failed"
 		state.BlockedByCI = false
 		state.Checks = checkResults
+		clearNetworkRetry(state)
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 }
@@ -624,6 +626,7 @@ func doRevise(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 			state.Phase = "blocked"
 			state.BlockedReason = "bug not reproduced: " + summary
 			state.BlockedByCI = false
+			clearNetworkRetry(state)
 		})
 		app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 		_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
@@ -1919,6 +1922,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 			state.Phase = "blocked"
 			state.BlockedReason = "bug not reproduced: " + summary
 			state.BlockedByCI = false
+			clearNetworkRetry(state)
 		})
 		app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 		_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
@@ -2071,6 +2075,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		// A new PR owes no prompt yet; a leftover flag would post one before
 		// its own settle job has had the chance.
 		state.MergePromptPending = false
+		clearNetworkRetry(state)
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, agentLabelForPRPush(app, ciEnabled))
 
@@ -2358,6 +2363,7 @@ func settleCIGate(ctx context.Context, app *AppContext, issue Issue, pr PullRequ
 		state.Phase = "blocked"
 		state.BlockedReason = reason
 		state.BlockedByCI = true
+		clearNetworkRetry(state)
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
 	postStatusComment(ctx, app, number, strings.Join([]string{

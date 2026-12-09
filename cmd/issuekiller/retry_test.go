@@ -466,6 +466,87 @@ func TestRetryNetworkBlockedDropsStaleBookkeeping(t *testing.T) {
 	}
 }
 
+// A retry job that finishes with failed checks parks the task itself, without
+// going through blockIssue. The armed retry must be cleared then, or the poll
+// reruns the implementation and finally claims the network never came back.
+func TestReportCheckFailuresClearsNetworkRetry(t *testing.T) {
+	fixture, app := newBlockedTestApp(t)
+	app.Store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "implementing"
+		st.NetworkRetryStage = "work"
+		st.NetworkRetries = 2
+		st.NetworkRetryAt = time.Now().Add(time.Hour).Format(time.RFC3339)
+	})
+
+	reportCheckFailures(context.Background(), app, 5, "/tmp/worktree", []CheckResult{
+		{Name: "test", OK: false, OutputTail: "boom"},
+	})
+
+	st := app.Store.Issue("acme/app", 5)
+	if st.Phase != "blocked" || st.BlockedReason != "checks failed" {
+		t.Fatalf("state = %+v, want the task parked on its checks", st)
+	}
+	if st.NetworkRetryStage != "" || st.NetworkRetries != 0 || st.NetworkRetryAt != "" || st.BlockNoticePending {
+		t.Fatalf("state = %+v, want the retry bookkeeping cleared", st)
+	}
+	labels, comments := fixture.snapshot()
+	if !hasLabelName(labels, awaitingLabel) || len(comments) != 1 {
+		t.Fatalf("labels = %v, comments = %v; want the normal check-failure notice", labels, comments)
+	}
+}
+
+// A successful retry opens a PR and the CI settle may block it before the next
+// scan. That self-park must clear the retry too, otherwise the scan reruns the
+// whole implementation instead of leaving the CI block for retryBlockedCI.
+func TestSettleCIGateClearsNetworkRetry(t *testing.T) {
+	store := newTestStore(t)
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "implementing"
+		st.NetworkRetryStage = "work"
+		st.NetworkRetries = 3
+		st.NetworkRetryAt = time.Now().Add(time.Hour).Format(time.RFC3339)
+	})
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/workflows"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 1})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/abc123/check-runs"):
+			_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
+				testCheckRun("test", "completed", conclusion("failure"), time.Now(), nil),
+			}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/master/check-runs"):
+			_ = json.NewEncoder(w).Encode(CheckRuns{})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/5/comments"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 901})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	app := &AppContext{
+		Cfg:        &Config{},
+		Repo:       RepoConfig{FullName: "acme/app", Language: "en"},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+
+	pr := PullRequest{Number: 50}
+	pr.Head.SHA = "abc123"
+	pr.Base.Ref = "master"
+	if ready, _ := settleCIGate(context.Background(), app, Issue{Number: 5}, pr); ready {
+		t.Fatal("settleCIGate reported a red PR as ready")
+	}
+
+	st := store.Issue("acme/app", 5)
+	if st.Phase != "blocked" || !st.BlockedByCI {
+		t.Fatalf("state = %+v, want a CI-blocked task", st)
+	}
+	if st.NetworkRetryStage != "" || st.NetworkRetries != 0 || st.NetworkRetryAt != "" || st.BlockNoticePending {
+		t.Fatalf("state = %+v, want the retry bookkeeping cleared", st)
+	}
+}
+
 func hasLabelName(labels []string, want string) bool {
 	for _, name := range labels {
 		if name == want {

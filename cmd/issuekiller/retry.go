@@ -139,3 +139,15 @@ func networkRetryDue(st IssueState, now time.Time) bool {
 	}
 	return !now.Before(at)
 }
+
+// clearNetworkRetry drops the retry bookkeeping once the stage leaves the
+// blocked retry state or succeeds. Without it, a retry job that parks on failed
+// checks or an unreproducible bug (or a successful retry whose PR the CI settle
+// blocks) leaves the stage armed, so the next scan reruns the work up to the
+// budget and posts a misleading "network did not come back" notice.
+func clearNetworkRetry(state *IssueState) {
+	state.NetworkRetryStage = ""
+	state.NetworkRetries = 0
+	state.NetworkRetryAt = ""
+	state.BlockNoticePending = false
+}

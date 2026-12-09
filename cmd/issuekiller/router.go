@@ -1574,7 +1574,11 @@ func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 				continue
 			}
 		}
-		if st.Phase == "blocked" {
+		// A network retry deliberately leaves the blocked row without a status
+		// comment. Adopting the newest bot comment here would find the plan the
+		// owner already approved and restart the work immediately, bypassing
+		// both the backoff and the attempt budget.
+		if st.Phase == "blocked" && st.NetworkRetryStage == "" {
 			statusID := st.StatusCommentID
 			if statusID == 0 {
 				statusID = r.latestStatusCommentID(ctx, app, number)
