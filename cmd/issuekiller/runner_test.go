@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func TestCodexArgs(t *testing.T) {
 		Model:  "gpt-5.1-codex",
 		RunDir: "/tmp/run",
 	}, "/tmp/run/last.txt")
-	for _, want := range []string{"exec", "implement it", "--cd", "/tmp/worktree", "--full-auto", "--model", "gpt-5.1-codex", "--add-dir", "/tmp/run", "--output-last-message", "/tmp/run/last.txt"} {
+	for _, want := range []string{"exec", "implement it", "--cd", "/tmp/worktree", "--full-auto", "--json", "--model", "gpt-5.1-codex", "--add-dir", "/tmp/run", "--output-last-message", "/tmp/run/last.txt"} {
 		if !slices.Contains(args, want) {
 			t.Fatalf("missing %q in %v", want, args)
 		}
@@ -615,5 +616,243 @@ func TestNewCodingRunner(t *testing.T) {
 	}
 	if _, err := newCodingRunner("vim"); err == nil {
 		t.Fatal("expected unsupported runner error")
+	}
+}
+
+func TestOpencodeSessionDeleteArgs(t *testing.T) {
+	got := opencodeSessionDeleteArgs("ses_123")
+	want := []string{"session", "delete", "ses_123"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("opencode session delete args = %v, want %v", got, want)
+	}
+}
+
+func TestCodexSessionID(t *testing.T) {
+	const id = "019e6498-d0dc-7811-96a0-b849a798ac58"
+	if got := codexSessionID(`{"type":"thread.started","thread_id":"` + id + `"}`); got != id {
+		t.Fatalf("thread id = %q, want %q", got, id)
+	}
+	for _, line := range []string{
+		`{"type":"item.completed","thread_id":"` + id + `"}`,
+		`not json`,
+		`{"type":"thread.started"}`,
+	} {
+		if got := codexSessionID(line); got != "" {
+			t.Fatalf("codexSessionID(%q) = %q, want empty", line, got)
+		}
+	}
+}
+
+func TestCleanSessionRemovesOnlyTheRecordedSession(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+
+	const (
+		id    = "11111111-1111-4111-8111-111111111111"
+		other = "22222222-2222-4222-8222-222222222222"
+	)
+	write := func(rel string) string {
+		path := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+		if err := os.WriteFile(path, []byte("session\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		return path
+	}
+	claudeFile := write(filepath.Join(".claude", "projects", "-repo-", id+".jsonl"))
+	claudeSidecar := write(filepath.Join(".claude", "projects", "-repo-", id, "tool-results", "out.txt"))
+	codexFile := write(filepath.Join(".codex", "sessions", "2026", "12", "09", "rollout-2026-12-09T00-00-00-"+id+".jsonl"))
+	codexIndex := filepath.Join(home, ".codex", "session_index.jsonl")
+	if err := os.MkdirAll(filepath.Dir(codexIndex), 0o755); err != nil {
+		t.Fatalf("mkdir codex index: %v", err)
+	}
+	indexBody := `{"id":"` + id + `","thread_name":"ours"}` + "\n" + `{"id":"` + other + `","thread_name":"theirs"}` + "\n"
+	if err := os.WriteFile(codexIndex, []byte(indexBody), 0o644); err != nil {
+		t.Fatalf("write codex index: %v", err)
+	}
+	piFile := write(filepath.Join(".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl"))
+	ompFile := write(filepath.Join(".omp", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl"))
+	keep := []string{
+		write(filepath.Join(".claude", "projects", "-repo-", other+".jsonl")),
+		write(filepath.Join(".codex", "sessions", "2026", "12", "09", "rollout-2026-12-09T00-00-00-"+other+".jsonl")),
+		write(filepath.Join(".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+other+".jsonl")),
+		write(filepath.Join(".omp", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+other+".jsonl")),
+	}
+
+	for _, runner := range []CodingRunner{&claudeRunner{}, &codexRunner{}, &piRunner{}, &ompRunner{}} {
+		if err := runner.(SessionCleaner).CleanSession(context.Background(), id); err != nil {
+			t.Fatalf("%s cleanup: %v", runner.ID(), err)
+		}
+	}
+	for _, path := range []string{claudeFile, codexFile, piFile, ompFile} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after cleanup", path)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(filepath.Dir(claudeSidecar))); !os.IsNotExist(err) {
+		t.Errorf("Claude Code sidecar directory still exists after cleanup")
+	}
+	for _, path := range keep {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("unrelated session %s was removed: %v", path, err)
+		}
+	}
+	index, err := os.ReadFile(codexIndex)
+	if err != nil {
+		t.Fatalf("read codex index: %v", err)
+	}
+	if strings.Contains(string(index), id) {
+		t.Errorf("codex session index still references %s:\n%s", id, index)
+	}
+	if !strings.Contains(string(index), other) {
+		t.Errorf("codex session index lost an unrelated row:\n%s", index)
+	}
+}
+
+func TestCleanSessionIgnoresMissingStores(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+	for _, runner := range []CodingRunner{&claudeRunner{}, &codexRunner{}, &piRunner{}, &ompRunner{}} {
+		if err := runner.(SessionCleaner).CleanSession(context.Background(), "missing-session"); err != nil {
+			t.Fatalf("%s cleanup of a missing store: %v", runner.ID(), err)
+		}
+	}
+}
+
+func TestPiSessionRootsHonorSettingsSessionDir(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	agentDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatalf("mkdir agent dir: %v", err)
+	}
+	custom := t.TempDir()
+	settings := `{"sessionDir":` + strconv.Quote(custom) + `}`
+	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(settings), 0o644); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	if roots := piSessionRoots(); !slices.Contains(roots, custom) {
+		t.Fatalf("PI settings sessionDir missing from roots: %v", roots)
+	}
+}
+
+func TestCleanSessionsRemovesMultipleIDs(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+	const (
+		first  = "11111111-1111-4111-8111-111111111111"
+		second = "22222222-2222-4222-8222-222222222222"
+		other  = "33333333-3333-4333-8333-333333333333"
+	)
+	write := func(id string) string {
+		path := filepath.Join(home, ".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("session\n"), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return path
+	}
+	firstPath, secondPath, otherPath := write(first), write(second), write(other)
+	if err := (&piRunner{}).CleanSessions(context.Background(), []string{first, second}); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	for _, path := range []string{firstPath, secondPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s still exists", path)
+		}
+	}
+	if _, err := os.Stat(otherPath); err != nil {
+		t.Errorf("unrelated session was removed: %v", err)
+	}
+}
+
+func TestOmpSessionRootsHonorConfigDir(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	cases := []struct {
+		configDir string
+		want      string
+	}{
+		{t.TempDir(), ""},
+		{"~/.omp-custom", filepath.Join(home, ".omp-custom", "agent", "sessions")},
+		{".omp-relative", filepath.Join(home, ".omp-relative", "agent", "sessions")},
+	}
+	for i, tc := range cases {
+		t.Setenv("PI_CONFIG_DIR", tc.configDir)
+		want := tc.want
+		if i == 0 {
+			want = filepath.Join(tc.configDir, "agent", "sessions")
+		}
+		if roots := ompSessionRoots(); !slices.Contains(roots, want) {
+			t.Fatalf("PI_CONFIG_DIR=%q roots = %v, want %s", tc.configDir, roots, want)
+		}
+	}
+}
+
+func TestFileSessionCleanupStopsOnCancelledContext(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+	const id = "11111111-1111-4111-8111-111111111111"
+	path := filepath.Join(home, ".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("session\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (&piRunner{}).CleanSession(ctx, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cleanup error = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("session file was removed despite a cancelled context: %v", err)
 	}
 }
