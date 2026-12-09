@@ -195,8 +195,9 @@ dependencies.
 
 `IssueState` (`state.go`) is keyed by issue number inside
 `Repos[fullName].Issues["<n>"]`. Important fields: `Phase`, `Plan`,
-`SessionID` (coding-agent session; cleared and the session deleted when the task
-reaches `done`/`cancelled`), `Branch`, `Worktree`, `PRNumber`, `PRURL`,
+`SessionID` (the current coding-agent session), `SessionIDs` (every session the
+task has created; codex opens a new thread per stage, so cleanup deletes the
+whole list), `Branch`, `Worktree`, `PRNumber`, `PRURL`,
 `PRCommentID` (the 👍 target), `StatusCommentID` (the last “needs you”
 comment, also a 👍 target), `MergePromptPending` (a green CI gate whose merge
 invitation the API refused; the poll reposts it), `Checks`, `Screenshots`,
@@ -477,7 +478,9 @@ run failed), so it never shows up in the CLI's session list.
 
 **Plan** (`doPlan`) — prompt `plan.md`, detached worktree from the base branch,
 posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
-`awaiting_approval`.
+`awaiting_approval`. The plan session is tracked in `SessionIDs`; implement
+starts a new session, so the old plan thread is deleted with the rest when the
+task finishes. A failed or unusable plan run deletes its session immediately.
 
 **Implement** (`doImplement`) — creates/reuses the worktree and branch, prompt
 `implement.md` (includes comments, plan, `NOTES` from approval text and
@@ -486,7 +489,8 @@ posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
 1. `loadManifest(runDir)` reads `result.json` (summary, changes, tests,
    screenshots, `abort`).
 2. `runChecksWithFixes` runs `checks.json` with up to `maxFixRounds` repair
-   rounds using `fix.md`.
+   rounds using `fix.md`. Every fix round reports its session id, so codex's
+   per-run threads are all kept in `SessionIDs` for the final cleanup.
 3. Commit, then — when `autoReview` is on, the default — a read-only self-check
    runs in its own agent session with `self_review.md` over
    `git diff origin/<base>...HEAD`, writing `review.json` with the same
@@ -506,10 +510,15 @@ posts the plan comment, stores `Plan`, `PlanCommentID`, `SessionID`, sets
    the implementation summary. The outcome (clean, how many rounds ran,
    remaining findings, not reviewed) is appended to the PR body and the
    “实现完成” comment. Each review round is its own one-off session and is
-   deleted immediately after its `review.json` is read; the repair round keeps
-   using the implement session.
+   deleted immediately after its `review.json` is read; the repair round reuses
+   the implement session where the CLI supports it, and any new id it creates is
+   tracked for the final cleanup.
 4. Push, create the PR (`Closes #n` in the body), post the “实现完成” comment,
    then hand CI to the `ci` queue (`app.EnqueueCI`).
+
+A failed implement or revise run deletes the session it created when that id is
+not the one the task kept; the old session survives so `continue` can still
+resume it.
 
 **Revise** (`doRevise`) — same worktree and agent session, prompt `revise.md`
 with the feedback text, local checks with fixes, commit/push, comment, then the
@@ -558,7 +567,10 @@ removed afterwards, along with the one-off review session.
 into a branch worktree, resolve conflicts with `conflict_fix.md` (merge the base,
 agent resolves, checks run, push to the head repo), wait for GitHub checks and
 squash-merge. Uses `conflictTarget` so the same resolution code works for issue
-worktrees (push to the base repo) and fork PRs (push to the fork).
+worktrees (push to the base repo) and fork PRs (push to the fork). A PR-only
+merge has no `IssueState`: the conflict resolver reports every session it (and
+its fix rounds) creates to `RememberSession`, and `doMergePR` deletes that list
+before removing the temporary worktree.
 
 **Modify PR** (`doModifyPR`) — applies an approver's instruction to a PR the
 daemon does not own. It fetches the PR head into a branch worktree, runs the
@@ -566,7 +578,9 @@ agent with `modify_pr.md`, runs `checks.json` (with repair rounds), commits and
 pushes to `pr.Head.Ref` on `pr.Head.Repo` (`pushBranchTo`). `canPushToPR`
 allows same-repository branches and forks with `maintainer_can_modify`; without
 it the daemon comments that it cannot push. The worktree and local branch are
-removed afterwards, and the modify agent's one-off session is deleted too. It
+removed afterwards, and the modify agent's one-off session is deleted too. The
+main run's id is reused by the fix rounds and all of their ids are deleted after
+the checks finish, so a codex fix round cannot leave a thread behind. It
 returns whether the branch was pushed, and with
 `autoMerge` (the review 👍 path) `finishPRModify` posts the update comment and
 runs `mergeReviewedPR`, which merges once the pushed head passes the gate. The
@@ -604,10 +618,12 @@ no comment to 👍 and nothing would resume it.
    base moved after the check, so the loop resolves once more and retries
    (`isConflictError`). Other failures park the issue.
 
-On success: squash-merge, delete the branch, delete the recorded agent session,
-close the issue, remove the worktree and local branch, clear `SessionID`, set
-`done`. The cancel paths (`doCancel`, `cancelUnmergedPR`, `doCloseIssue`) do the
-same cleanup and move to `cancelled`.
+On success: squash-merge, delete the branch, delete every recorded agent
+session, close the issue, remove the worktree and local branch, clear
+`SessionID`/`SessionIDs`, set `done`. Cleanup rereads the store because conflict
+and CI repair rounds can add a newer id after `doMerge` took its snapshot. The
+cancel paths (`doCancel`, `cancelUnmergedPR`, `doCloseIssue`) do the same
+cleanup and move to `cancelled`.
 
 ## 9. CI gate and repair (`actions.go`)
 
@@ -773,21 +789,23 @@ the CLI exited 0 (`piStreamError`), because `omp --resume` can fall back to the
 interactive session picker; text is not required, so a terse agent still
 passes.
 
-**Session cleanup.** A task's session is deleted when the task reaches
+**Session cleanup.** A task's sessions are deleted when the task reaches
 `done`/`cancelled`, before its worktree is removed; triage, self-review, PR
 review and modify-PR sessions are one-off and are deleted as soon as the run
-returns (also on failure). `SessionID` is cleared after a task-level delete, so
-`@agent continue` on a finished task starts a fresh session. Cleanup is best
-effort: `SessionCleaner` is optional, runs with a 20 s timeout on a context
-detached from the (possibly cancelled) job, and a failure is only a WARN — it
-never changes the phase. Only the id the daemon recorded is passed; a user's own
-sessions are never listed or touched.
+returns (also on failure). `trackSession` keeps the current `SessionID` and every
+earlier id in `SessionIDs`, because codex opens a new thread for each stage and
+fix round. Cleanup rereads the store and deletes the whole list, then clears
+both fields, so `@agent continue` on a finished task starts a fresh session.
+Cleanup is best effort: `SessionCleaner` is optional, runs with a 20 s timeout on
+a context detached from the (possibly cancelled) job, and a failure is only a
+WARN — it never changes the phase. Only ids the daemon recorded are passed; a
+user's own sessions are never listed or touched.
 
 | agent | cleanup |
 | --- | --- |
 | `opencode` | `opencode session delete <id>` (also removes child sessions) |
 | `claude` | delete `~/.claude/projects/<project>/<id>.jsonl` and the `<id>/` tool-results directory; no CLI delete command |
-| `codex` | delete `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`); the id comes from `thread.started` in `codex exec --json`; no CLI delete command |
+| `codex` | delete `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`) plus the matching row in `~/.codex/session_index.jsonl`; the id comes from `thread.started` in `codex exec --json`; no CLI delete command |
 | `pi` | delete `<agent>/sessions/<project>/<timestamp>_<id>.jsonl`; no CLI delete command |
 | `omp` | delete `<agent>/sessions/<project>/<timestamp>_<id>.jsonl`; no CLI delete command |
 
@@ -795,7 +813,9 @@ The file-based stores also honour their own relocation variables:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and, for omp,
 `XDG_DATA_HOME`. For omp the default profile, named profiles under
-`profiles/*`, and the XDG layout are all searched by session id.
+`profiles/*`, and the XDG layout are all searched by session id. Codex's
+`session_index.jsonl` row is removed with its rollout; its SQLite thread list is
+left to codex's own reconciliation, which sees the missing rollout.
 
 A failed CLI run must still say *why*. `runProcess` reports the plain exit as
 `agentExitError`: `coding agent exited N` plus the stderr tail when the CLI wrote
@@ -1165,8 +1185,8 @@ keeps tests quiet. Notable coverage:
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
 | `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped at `selfReviewMaxRounds` (3), one progress comment per repair round, remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, each one-off review session cleaned while the implement session survives, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 3 rounds, missing file, `autoReview` off) |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start, the one-off triage session being cleaned |
-| `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory) with unrelated ids kept, missing session stores treated as success, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
-| `session_cleanup_test.go` | done/cancel/closed-PR cleanup passes the recorded session id, clears `SessionID`, and a failing delete still leaves the phase at `done`/`cancelled` |
+| `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory, Codex's `session_index.jsonl` row) with unrelated ids kept, missing session stores treated as success, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
+| `session_cleanup_test.go` | done/cancel/closed-PR cleanup deletes every id in `SessionIDs`, rereads the store instead of a stale `doMerge` snapshot, clears both session fields, and a failing delete still leaves the phase at `done`/`cancelled` |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |

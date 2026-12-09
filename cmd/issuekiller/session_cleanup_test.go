@@ -60,6 +60,7 @@ func TestDoCancelCleansSessionBestEffort(t *testing.T) {
 	app.Store.UpdateIssue("o/r", 5, func(st *IssueState) {
 		st.Phase = "implementing"
 		st.SessionID = "sess-5"
+		st.SessionIDs = []string{"sess-4", "sess-5"}
 		st.Branch = "agent/issue-5"
 	})
 	runner := &cleanupRunner{err: errors.New("delete refused")}
@@ -71,11 +72,11 @@ func TestDoCancelCleansSessionBestEffort(t *testing.T) {
 	if got.Phase != "cancelled" {
 		t.Fatalf("phase = %q, want cancelled after a failed cleanup", got.Phase)
 	}
-	if got.SessionID != "" {
-		t.Fatalf("session id = %q, want empty after cancel", got.SessionID)
+	if got.SessionID != "" || len(got.SessionIDs) != 0 {
+		t.Fatalf("session state = %q %v, want empty after cancel", got.SessionID, got.SessionIDs)
 	}
-	if !slices.Equal(runner.ids, []string{"sess-5"}) {
-		t.Fatalf("cleaned ids = %v, want [sess-5]", runner.ids)
+	if !slices.Equal(runner.ids, []string{"sess-4", "sess-5"}) {
+		t.Fatalf("cleaned ids = %v, want [sess-4 sess-5]", runner.ids)
 	}
 }
 
@@ -101,6 +102,66 @@ func TestFinishMergedIssueCleansSession(t *testing.T) {
 	}
 	if !slices.Equal(runner.ids, []string{"sess-7"}) {
 		t.Fatalf("cleaned ids = %v, want [sess-7]", runner.ids)
+	}
+}
+
+func TestFinishMergedIssueUsesStoredSessionAfterMergeRounds(t *testing.T) {
+	app := cleanupTestAPI(t)
+	app.Store.UpdateIssue("o/r", 8, func(st *IssueState) {
+		st.Phase = "merging"
+		trackSession(st, "sess-old")
+		st.Branch = "agent/issue-8"
+		st.PRNumber = 80
+	})
+	stale := app.Store.Issue("o/r", 8)
+	// A conflict resolution or CI repair wrote newer ids after doMerge took its
+	// snapshot; cleanup must use the store, not this stale copy.
+	app.Store.UpdateIssue("o/r", 8, func(st *IssueState) {
+		trackSession(st, "sess-new")
+		trackSession(st, "sess-newer")
+	})
+	runner := &cleanupRunner{}
+	withCleanupRunner(t, runner)
+
+	finishMergedIssue(context.Background(), app, 8, stale)
+
+	got := app.Store.Issue("o/r", 8)
+	if got.Phase != "done" {
+		t.Fatalf("phase = %q, want done", got.Phase)
+	}
+	if got.SessionID != "" || len(got.SessionIDs) != 0 {
+		t.Fatalf("session state = %q %v, want empty after a merge", got.SessionID, got.SessionIDs)
+	}
+	if !slices.Equal(runner.ids, []string{"sess-old", "sess-new", "sess-newer"}) {
+		t.Fatalf("cleaned ids = %v, want the whole stored history", runner.ids)
+	}
+}
+
+func TestTrackSessionKeepsEveryID(t *testing.T) {
+	var st IssueState
+	trackSession(&st, "first")
+	trackSession(&st, "second")
+	trackSession(&st, "first")
+	if st.SessionID != "first" {
+		t.Fatalf("current session = %q, want first", st.SessionID)
+	}
+	if !slices.Equal(st.SessionIDs, []string{"first", "second"}) {
+		t.Fatalf("session history = %v", st.SessionIDs)
+	}
+}
+
+func TestCleanReplacedSessionKeepsTheStoredID(t *testing.T) {
+	app := cleanupTestAPI(t)
+	runner := &cleanupRunner{}
+	withCleanupRunner(t, runner)
+
+	cleanReplacedSession(context.Background(), app, "kept", "kept")
+	if len(runner.ids) != 0 {
+		t.Fatalf("cleaned the stored session: %v", runner.ids)
+	}
+	cleanReplacedSession(context.Background(), app, "kept", "failed-run")
+	if !slices.Equal(runner.ids, []string{"failed-run"}) {
+		t.Fatalf("cleaned ids = %v, want [failed-run]", runner.ids)
 	}
 }
 

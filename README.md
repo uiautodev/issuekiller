@@ -68,12 +68,13 @@ posts the plan, `mode: build` always skips it. See the
 - **One worktree per issue.** Its own branch and bot-authored commits, so your
   working clone is never touched; a restart resumes it.
 - **Cleans up after itself.** Finishing or cancelling a task removes its
-  worktree and its coding-agent session; one-off triage, self-review, PR review
+  worktree and its coding-agent sessions; one-off triage, self-review, PR review
   and modify-PR sessions are deleted as soon as they finish. opencode uses its
   `session delete` command; Claude Code, Codex, Pi and Oh My Pi have no delete
-  command, so only the recorded session file under their own store is removed.
-  `state.json` drops the session id too, so `@agent continue` on a finished task
-  starts with fresh context.
+  command, so only the recorded session files under their own store are removed.
+  Codex starts a thread per stage, so every thread a task created is tracked and
+  removed. `state.json` drops the session ids too, so `@agent continue` on a
+  finished task starts with fresh context.
 - **Verifies and repairs CI itself.** The coding agent writes the commands that
   prove its work (`checks.json`), the daemon runs them and hands failures back;
   a red or stuck PR check goes back to the agent too, and only an exhausted

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -1207,18 +1208,93 @@ func (r *claudeRunner) CleanSession(_ context.Context, sessionID string) error {
 	})
 }
 
-func codexSessionRoots() []string {
+func codexHome() string {
 	base := filepath.Join(sessionHomeDir(), ".codex")
 	if dir := strings.TrimSpace(os.Getenv("CODEX_HOME")); dir != "" {
 		base = expandHome(dir)
 	}
+	return base
+}
+
+func codexSessionRoots() []string {
+	base := codexHome()
 	return []string{filepath.Join(base, "sessions"), filepath.Join(base, "archived_sessions")}
 }
 
+// codexIndexMu serializes our own read-modify-write of session_index.jsonl so
+// two cleanup jobs cannot drop each other's unrelated rows.
+var codexIndexMu sync.Mutex
+
+// removeCodexSessionIndex drops the session's row from session_index.jsonl.
+// `codex resume` reads that index (alongside its state DB), so removing only the
+// rollout file would leave a row whose transcript no longer exists.
+func removeCodexSessionIndex(home, sessionID string) error {
+	path := filepath.Join(home, "session_index.jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	kept := make([]string, 0, len(lines))
+	changed := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			var entry struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal([]byte(trimmed), &entry) == nil && entry.ID == sessionID {
+				changed = true
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	if !changed {
+		return nil
+	}
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".session_index-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(strings.Join(kept, "\n")); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		// Windows does not always replace an existing file. Keep the index
+		// usable even when the atomic swap is unavailable.
+		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
+			return err
+		}
+		return os.Rename(tmpName, path)
+	}
+	return nil
+}
+
 func (r *codexRunner) CleanSession(_ context.Context, sessionID string) error {
-	return removeSessionFromRoots(codexSessionRoots(), sessionID, func(name string) bool {
+	removeErr := removeSessionFromRoots(codexSessionRoots(), sessionID, func(name string) bool {
 		return name == sessionID+".jsonl" || strings.HasSuffix(name, "-"+sessionID+".jsonl")
 	})
+	codexIndexMu.Lock()
+	indexErr := removeCodexSessionIndex(codexHome(), sessionID)
+	codexIndexMu.Unlock()
+	return errors.Join(removeErr, indexErr)
 }
 
 func piSessionRoots() []string {

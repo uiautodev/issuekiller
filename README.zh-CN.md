@@ -59,8 +59,9 @@ flowchart LR
 - **用完自己清理。** 任务完成或取消时，worktree 和编码 agent 的会话一起删除；
   triage、自检、PR review、改 PR 这类一次性会话在跑完（包括失败）后立即删除。
   opencode 用自带的 `session delete`；Claude Code、Codex、Pi、Oh My Pi 没有删除
-  命令，只按记录过的 session id 删除它们各自存储里的那个会话文件。`state.json`
-  里的 session id 也会清空，所以已完成的任务再 `@agent continue` 会从新会话开始。
+  命令，只按记录过的 session id 删除它们各自存储里的会话文件。Codex 每个阶段都会
+  新建 thread，因此会记录任务产生过的所有 id 并逐个删除。`state.json` 里的
+  session id 也会清空，所以已完成的任务再 `@agent continue` 会从新会话开始。
 - **自己验证、自己修 CI。** 编码 agent 写下 `checks.json`，daemon 负责跑；失败、
   CI 变红或卡住都回到 agent 手里，轮次用完才停在 `blocked`。因 CI 失败停下的
   任务，等 PR 检查转绿后会自动重试合并。开 PR 之前，还会用一个独立的 agent session

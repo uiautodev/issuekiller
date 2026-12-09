@@ -220,6 +220,81 @@ func runDirFor(ctx *AppContext, issueNumber int) string {
 	return dir
 }
 
+// trackSession records the session a task is using and keeps the previous ones
+// in SessionIDs. codex starts a fresh thread for every stage and fix round, so
+// the latest id alone would leave the earlier threads behind at cleanup.
+func trackSession(st *IssueState, sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	if current := strings.TrimSpace(st.SessionID); current != "" && current != sessionID {
+		st.SessionIDs = appendUniqueString(st.SessionIDs, current)
+	}
+	st.SessionIDs = appendUniqueString(st.SessionIDs, sessionID)
+	st.SessionID = sessionID
+}
+
+func appendUniqueString(list []string, value string) []string {
+	for _, item := range list {
+		if item == value {
+			return list
+		}
+	}
+	return append(list, value)
+}
+
+// rememberIssueSession stores a session produced by a run so a later cleanup
+// can delete it even after a newer session replaced it.
+func rememberIssueSession(app *AppContext, number int, sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(st *IssueState) {
+		trackSession(st, sessionID)
+	})
+}
+
+// cleanSessions deletes every distinct id, ignoring failures per session.
+func cleanSessions(ctx context.Context, app *AppContext, ids []string) {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cleanSession(ctx, app, id)
+	}
+}
+
+// cleanReplacedSession removes a failed run's id only when it is not the id the
+// task still references; an agent that resumed the stored session must keep it
+// for `@agent continue`.
+func cleanReplacedSession(ctx context.Context, app *AppContext, kept, sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || sessionID == strings.TrimSpace(kept) {
+		return
+	}
+	cleanSession(ctx, app, sessionID)
+}
+
+// cleanIssueSessions reads the store instead of a stage snapshot: merge
+// conflict and CI repair rounds write newer ids while the stage still holds its
+// old IssueState copy.
+func cleanIssueSessions(ctx context.Context, app *AppContext, number int) {
+	st := app.Store.Issue(app.Repo.FullName, number)
+	ids := append([]string(nil), st.SessionIDs...)
+	if st.SessionID != "" {
+		ids = append(ids, st.SessionID)
+	}
+	cleanSessions(ctx, app, ids)
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+		state.SessionID = ""
+		state.SessionIDs = nil
+	})
+}
+
 func react(ctx context.Context, app *AppContext, trigger Trigger, content string) {
 	if trigger.CommentID > 0 {
 		_ = app.GH.ReactComment(ctx, app.Repo.FullName, trigger.CommentID, content)
@@ -302,12 +377,14 @@ func doPlan(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) 
 		Log:     app.Log,
 	})
 	if err != nil {
+		cleanSession(ctx, app, result.SessionID)
 		blockIssue(ctx, app, number, fmt.Errorf("plan failed: %w", err))
 		return
 	}
 	app.Log.Debug("plan result: session=%s chars=%d", firstNonEmpty(result.SessionID, "(none)"), len(result.Text))
 	plan := trimToPlan(stripFences(result.Text))
 	if len(plan) < 40 {
+		cleanSession(ctx, app, result.SessionID)
 		blockIssue(ctx, app, number, fmt.Errorf("plan is empty"))
 		return
 	}
@@ -318,6 +395,7 @@ func doPlan(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) 
 		plan = plan[:55000] + "\n\n" + app.text(number, "plan.truncated")
 	}
 	if issueCancelled(app, number) {
+		cleanSession(ctx, app, result.SessionID)
 		app.Log.Debug("skip plan comment for cancelled %s#%d", app.Repo.FullName, number)
 		return
 	}
@@ -332,6 +410,7 @@ func doPlan(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) 
 	}, "\n")
 	posted, err := app.GH.PostComment(ctx, app.Repo.FullName, number, body)
 	if err != nil {
+		cleanSession(ctx, app, result.SessionID)
 		blockIssue(ctx, app, number, fmt.Errorf("post plan: %w", err))
 		return
 	}
@@ -349,7 +428,7 @@ func doPlan(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) 
 		st.Plan = plan
 		st.PlanCommentID = posted.ID
 		st.PRCommentID = 0
-		st.SessionID = result.SessionID
+		trackSession(st, result.SessionID)
 		st.LastCommentID = lastComment
 	})
 	app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
@@ -475,7 +554,7 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	return verdict == triageBuild
 }
 
-func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunner, sessionID, worktree, runDir string) ([]CheckResult, bool) {
+func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunner, sessionID, worktree, runDir string, onSession func(string)) ([]CheckResult, bool) {
 	checks := loadChecks(worktree, runDir, app.Log)
 	checkResults, ok := runChecks(ctx, checks, worktree, runDir, app.Env(), app.Log)
 	for attempt := 1; !ok && attempt <= app.Cfg.MaxFixRounds; attempt++ {
@@ -498,7 +577,7 @@ func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunne
 			app.Log.Warn("render fix prompt: %v", promptErr)
 			break
 		}
-		if _, runErr := runner.Run(ctx, RunnerOptions{
+		result, runErr := runner.Run(ctx, RunnerOptions{
 			Cwd:       worktree,
 			Prompt:    fixPrompt,
 			SessionID: sessionID,
@@ -508,7 +587,14 @@ func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunne
 			Timeout:   app.Cfg.ImplementTimeout,
 			LogFile:   filepath.Join(runDir, fmt.Sprintf("fix-%d-%s.log", attempt, app.Repo.CodingAgent)),
 			Log:       app.Log,
-		}); runErr != nil {
+		})
+		// codex returns a new thread id per run; keep the latest for the next
+		// round and report every id so cleanup can delete them all.
+		sessionID = firstNonEmpty(result.SessionID, sessionID)
+		if onSession != nil {
+			onSession(result.SessionID)
+		}
+		if runErr != nil {
 			app.Log.Error("fix round %d failed: %v", attempt, runErr)
 		}
 		checks = loadChecks(worktree, runDir, app.Log)
@@ -611,12 +697,13 @@ func doRevise(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 		Log:       app.Log,
 	})
 	if err != nil {
+		cleanReplacedSession(ctx, app, st.SessionID, result.SessionID)
 		blockIssue(ctx, app, number, fmt.Errorf("revision failed: %w", err))
 		return
 	}
 	sessionID := firstNonEmpty(result.SessionID, st.SessionID)
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
-		state.SessionID = sessionID
+		trackSession(state, sessionID)
 	})
 
 	if early := loadManifest(runDir); early.Abort {
@@ -638,7 +725,9 @@ func doRevise(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 		return
 	}
 
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir, func(id string) {
+		rememberIssueSession(app, number, id)
+	})
 	if !ok {
 		reportCheckFailures(ctx, app, number, worktree, checkResults)
 		return
@@ -1321,6 +1410,15 @@ func doModifyPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		postReviewFailure(ctx, app, number, err)
 		return false
 	}
+	var sessionIDs []string
+	track := func(id string) {
+		if strings.TrimSpace(id) != "" {
+			sessionIDs = append(sessionIDs, id)
+		}
+	}
+	// The worktree is throwaway: delete the main run and every fix-round
+	// session once this function is about to return, on success or failure.
+	defer func() { cleanSessions(ctx, app, sessionIDs) }()
 	result, err := runner.Run(ctx, RunnerOptions{
 		Cwd:     worktree,
 		Prompt:  prompt,
@@ -1331,8 +1429,7 @@ func doModifyPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		LogFile: filepath.Join(runDir, fmt.Sprintf("modify-pr-%s.log", app.Repo.CodingAgent)),
 		Log:     app.Log,
 	})
-	// A modify run works on a throwaway worktree and is never resumed.
-	cleanSession(ctx, app, result.SessionID)
+	track(result.SessionID)
 	if err != nil {
 		postReviewFailure(ctx, app, number, fmt.Errorf("modify agent: %w", err))
 		return false
@@ -1341,7 +1438,7 @@ func doModifyPR(ctx context.Context, app *AppContext, trigger Trigger, pr PullRe
 		_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, app.text(number, "modify.nochange"))
 		return false
 	}
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, "", worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, result.SessionID, worktree, runDir, track)
 	if !ok {
 		_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
 			app.text(number, "modify.checks_failed"),
@@ -1473,6 +1570,7 @@ func doMergePR(ctx context.Context, app *AppContext, trigger Trigger, pr PullReq
 		removeWorktree(ctx, app.Local, worktree, true)
 		deleteLocalBranch(ctx, app.Local, branch)
 	}()
+	var sessionIDs []string
 	target := conflictTarget{
 		Number:       number,
 		Worktree:     worktree,
@@ -1480,7 +1578,15 @@ func doMergePR(ctx context.Context, app *AppContext, trigger Trigger, pr PullReq
 		RemoteURL:    prPushURL(app, pr),
 		RemoteBranch: pr.Head.Ref,
 		RunDir:       runDir,
+		RememberSession: func(sessionID string) {
+			if strings.TrimSpace(sessionID) != "" {
+				sessionIDs = append(sessionIDs, sessionID)
+			}
+		},
 	}
+	// A PR-only merge has no IssueState row to clean up later: collect conflict
+	// and fix-round sessions here and delete them before the worktree goes away.
+	defer func() { cleanSessions(ctx, app, sessionIDs) }()
 	rounds := 0
 	// GitHub can still report the pre-push "dirty" state for a head we just
 	// fixed; skip one round of conflict handling so a single conflict does not
@@ -1810,7 +1916,7 @@ func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner,
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := runner.Run(ctx, RunnerOptions{
+	result, runErr := runner.Run(ctx, RunnerOptions{
 		Cwd:       worktree,
 		Prompt:    prompt,
 		SessionID: sessionID,
@@ -1820,12 +1926,17 @@ func repairSelfReview(ctx context.Context, app *AppContext, runner CodingRunner,
 		Timeout:   app.Cfg.ImplementTimeout,
 		LogFile:   filepath.Join(runDir, fmt.Sprintf("self-review-fix-%d-%s.log", round, app.Repo.CodingAgent)),
 		Log:       app.Log,
-	}); err != nil {
+	})
+	rememberIssueSession(app, number, result.SessionID)
+	sessionID = firstNonEmpty(result.SessionID, sessionID)
+	if runErr != nil {
 		// A failed repair round is not fatal by itself: keep going and let the
 		// re-check decide, so the remaining findings are still reported.
-		app.Log.Warn("self-review fix for %s#%d failed: %v", app.Repo.FullName, number, err)
+		app.Log.Warn("self-review fix for %s#%d failed: %v", app.Repo.FullName, number, runErr)
 	}
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir, func(id string) {
+		rememberIssueSession(app, number, id)
+	})
 	if !ok {
 		return checkResults, false, nil
 	}
@@ -1912,6 +2023,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		Log:     app.Log,
 	})
 	if err != nil {
+		cleanReplacedSession(ctx, app, st.SessionID, result.SessionID)
 		blockIssue(ctx, app, number, fmt.Errorf("implement failed: %w", err))
 		return
 	}
@@ -1920,7 +2032,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		sessionID = st.SessionID
 	}
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
-		state.SessionID = sessionID
+		trackSession(state, sessionID)
 	})
 
 	if early := loadManifest(runDir); early.Abort {
@@ -1942,7 +2054,9 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 		return
 	}
 
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir, func(id string) {
+		rememberIssueSession(app, number, id)
+	})
 	if !ok {
 		reportCheckFailures(ctx, app, number, worktree, checkResults)
 		return
@@ -2609,13 +2723,14 @@ func ciRepairRound(ctx context.Context, app *AppContext, issue Issue, st *IssueS
 		Log:       app.Log,
 	})
 	if err != nil {
+		cleanReplacedSession(ctx, app, st.SessionID, result.SessionID)
 		return "", false, fmt.Errorf("ci repair agent: %w", err)
 	}
 	sessionID := firstNonEmpty(result.SessionID, st.SessionID)
 	if sessionID != "" {
 		st.SessionID = sessionID
 		app.Store.UpdateIssue(app.Repo.FullName, issue.Number, func(state *IssueState) {
-			state.SessionID = sessionID
+			trackSession(state, sessionID)
 		})
 	}
 	if issueCancelled(app, issue.Number) {
@@ -2626,7 +2741,9 @@ func ciRepairRound(ctx context.Context, app *AppContext, issue Issue, st *IssueS
 	if !dirty && head == beforeHead {
 		return "", false, nil
 	}
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir, func(id string) {
+		rememberIssueSession(app, issue.Number, id)
+	})
 	app.Store.UpdateIssue(app.Repo.FullName, issue.Number, func(state *IssueState) {
 		state.Checks = checkResults
 	})
@@ -2827,7 +2944,7 @@ func resolveConflicts(ctx context.Context, app *AppContext, issue Issue, st Issu
 		Cancelled:    func() bool { return issueCancelled(app, issue.Number) },
 		RememberSession: func(sessionID string) {
 			app.Store.UpdateIssue(app.Repo.FullName, issue.Number, func(state *IssueState) {
-				state.SessionID = sessionID
+				trackSession(state, sessionID)
 			})
 		},
 	}, round)
@@ -2884,6 +3001,7 @@ func resolveConflictsIn(ctx context.Context, app *AppContext, target conflictTar
 			Log:       app.Log,
 		})
 		if runErr != nil {
+			cleanReplacedSession(ctx, app, sessionID, result.SessionID)
 			return fmt.Errorf("conflict agent: %w", runErr)
 		}
 		sessionID = firstNonEmpty(result.SessionID, sessionID)
@@ -2898,7 +3016,11 @@ func resolveConflictsIn(ctx context.Context, app *AppContext, target conflictTar
 		}
 	}
 
-	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir)
+	checkResults, ok := runChecksWithFixes(ctx, app, runner, sessionID, worktree, runDir, func(id string) {
+		if id != "" && target.RememberSession != nil {
+			target.RememberSession(id)
+		}
+	})
 	if target.RecordChecks {
 		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
 			state.Checks = checkResults
@@ -3048,7 +3170,7 @@ func finishMergedIssue(ctx context.Context, app *AppContext, number int, st Issu
 	if err == nil && current.State == "open" {
 		_ = app.GH.UpdateIssue(ctx, app.Repo.FullName, number, map[string]any{"state": "closed", "state_reason": "completed"})
 	}
-	cleanSession(ctx, app, st.SessionID)
+	cleanIssueSessions(ctx, app, number)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		deleteLocalBranch(ctx, app.Local, st.Branch)
@@ -3083,7 +3205,7 @@ func cancelUnmergedPR(ctx context.Context, app *AppContext, issue Issue, st Issu
 	if st.Branch != "" {
 		_ = app.GH.DeleteBranch(ctx, app.Repo.FullName, st.Branch)
 	}
-	cleanSession(ctx, app, st.SessionID)
+	cleanIssueSessions(ctx, app, number)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		if st.Branch != "" {
@@ -3111,7 +3233,7 @@ func doCloseIssue(ctx context.Context, app *AppContext, issue Issue, st IssueSta
 			_ = app.GH.DeleteBranch(ctx, app.Repo.FullName, st.Branch)
 		}
 	}
-	cleanSession(ctx, app, st.SessionID)
+	cleanIssueSessions(ctx, app, number)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, true)
 		if st.Branch != "" {
@@ -3136,7 +3258,7 @@ func doCancel(ctx context.Context, app *AppContext, trigger Trigger, issue Issue
 	number := issue.Number
 	app.Log.Info("cancel for %s#%d", app.Repo.FullName, number)
 	react(ctx, app, trigger, "confused")
-	cleanSession(ctx, app, st.SessionID)
+	cleanIssueSessions(ctx, app, number)
 	if st.Worktree != "" {
 		removeWorktree(ctx, app.Local, st.Worktree, false)
 		deleteLocalBranch(ctx, app.Local, st.Branch)

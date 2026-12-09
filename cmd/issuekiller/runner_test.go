@@ -671,6 +671,14 @@ func TestCleanSessionRemovesOnlyTheRecordedSession(t *testing.T) {
 	claudeFile := write(filepath.Join(".claude", "projects", "-repo-", id+".jsonl"))
 	claudeSidecar := write(filepath.Join(".claude", "projects", "-repo-", id, "tool-results", "out.txt"))
 	codexFile := write(filepath.Join(".codex", "sessions", "2026", "12", "09", "rollout-2026-12-09T00-00-00-"+id+".jsonl"))
+	codexIndex := filepath.Join(home, ".codex", "session_index.jsonl")
+	if err := os.MkdirAll(filepath.Dir(codexIndex), 0o755); err != nil {
+		t.Fatalf("mkdir codex index: %v", err)
+	}
+	indexBody := `{"id":"` + id + `","thread_name":"ours"}` + "\n" + `{"id":"` + other + `","thread_name":"theirs"}` + "\n"
+	if err := os.WriteFile(codexIndex, []byte(indexBody), 0o644); err != nil {
+		t.Fatalf("write codex index: %v", err)
+	}
 	piFile := write(filepath.Join(".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl"))
 	ompFile := write(filepath.Join(".omp", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl"))
 	keep := []string{
@@ -697,6 +705,16 @@ func TestCleanSessionRemovesOnlyTheRecordedSession(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("unrelated session %s was removed: %v", path, err)
 		}
+	}
+	index, err := os.ReadFile(codexIndex)
+	if err != nil {
+		t.Fatalf("read codex index: %v", err)
+	}
+	if strings.Contains(string(index), id) {
+		t.Errorf("codex session index still references %s:\n%s", id, index)
+	}
+	if !strings.Contains(string(index), other) {
+		t.Errorf("codex session index lost an unrelated row:\n%s", index)
 	}
 }
 

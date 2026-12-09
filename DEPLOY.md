@@ -447,23 +447,27 @@ a fresh run with full context). Pi's `--resume` is not used: in print mode it
 opens the interactive session picker instead of resuming, so the daemon always
 passes `--session-id` for Pi, reusing the stored id on later stages.
 
-Sessions are also removed when they are no longer needed: a task's session is
+Sessions are also removed when they are no longer needed: a task's sessions are
 deleted when it reaches `done`/`cancelled`, before the worktree is removed, and
 the one-off triage, self-review, PR review and modify-PR sessions are deleted as
-soon as they finish. `state.json` drops the `sessionId` after that. Cleanup is
-best effort and only ever uses the id the daemon recorded for the task.
+soon as they finish. `state.json` keeps the current `sessionId` plus every older
+id in `sessionIds` (codex opens a new thread each stage/fix round) and clears
+both after cleanup. Cleanup is best effort and only ever uses ids the daemon
+recorded for the task.
 
 | `codingAgent` | how its session is deleted |
 | --- | --- |
 | `opencode` | `opencode session delete <id>` |
 | `claude` | removes `~/.claude/projects/<project>/<id>.jsonl` and its `<id>/` directory; the CLI has no delete command |
-| `codex` | removes `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`); the CLI has no delete command, so the id is read from `--json` |
+| `codex` | removes `~/.codex/sessions/**/rollout-*-<id>.jsonl` (and `archived_sessions`) plus the matching `~/.codex/session_index.jsonl` row; the CLI has no delete command, so the id is read from `--json` |
 | `pi` | removes `~/.pi/agent/sessions/<project>/<timestamp>_<id>.jsonl`; the CLI has no delete command |
 | `omp` | removes `~/.omp/agent/sessions/<project>/<timestamp>_<id>.jsonl` (default profile, named profiles and the XDG layout); the CLI has no delete command |
 
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` are honoured
-when set. A cleanup failure is logged as a warning and does not change the task
+when set. For codex the matching `session_index.jsonl` row is removed as well;
+its SQLite thread list is left to codex's own reconciliation once the rollout is
+gone. A cleanup failure is logged as a warning and does not change the task
 phase. Once a task's session is gone, `@agent continue` starts a fresh session
 instead of resuming the old context.
 

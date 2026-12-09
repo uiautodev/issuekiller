@@ -2062,6 +2062,7 @@ func (r *Router) HandleReopened(ctx context.Context, fullName string, issue Issu
 			state.Branch = ""
 			state.Worktree = ""
 			state.SessionID = ""
+			state.SessionIDs = nil
 			state.MergedAt = ""
 			state.IssueClosed = false
 		})
@@ -2078,6 +2079,7 @@ func (r *Router) HandleReopened(ctx context.Context, fullName string, issue Issu
 			state.Branch = ""
 			state.Worktree = ""
 			state.SessionID = ""
+			state.SessionIDs = nil
 			state.MergedAt = ""
 			state.BlockedReason = ""
 		})
