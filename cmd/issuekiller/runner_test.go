@@ -735,3 +735,62 @@ func TestCleanSessionIgnoresMissingStores(t *testing.T) {
 		}
 	}
 }
+
+func TestOmpSessionRootsHonorConfigDir(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	cases := []struct {
+		configDir string
+		want      string
+	}{
+		{t.TempDir(), ""},
+		{"~/.omp-custom", filepath.Join(home, ".omp-custom", "agent", "sessions")},
+		{".omp-relative", filepath.Join(home, ".omp-relative", "agent", "sessions")},
+	}
+	for i, tc := range cases {
+		t.Setenv("PI_CONFIG_DIR", tc.configDir)
+		want := tc.want
+		if i == 0 {
+			want = filepath.Join(tc.configDir, "agent", "sessions")
+		}
+		if roots := ompSessionRoots(); !slices.Contains(roots, want) {
+			t.Fatalf("PI_CONFIG_DIR=%q roots = %v, want %s", tc.configDir, roots, want)
+		}
+	}
+}
+
+func TestFileSessionCleanupStopsOnCancelledContext(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+	const id = "11111111-1111-4111-8111-111111111111"
+	path := filepath.Join(home, ".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("session\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (&piRunner{}).CleanSession(ctx, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cleanup error = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("session file was removed despite a cancelled context: %v", err)
+	}
+}

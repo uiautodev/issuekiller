@@ -380,7 +380,10 @@ Other rules:
   restart the fix on every scan. The thumbs-up is the merge approval: once the
   fix is pushed and the gate passes, `mergeReviewedPR` lands the PR without a
   second confirmation (`doMergePR`), and `finishMergedPR` clears the labels and
-  marks a tracked issue that opened the PR as `done`. Closing the PR before the
+  marks a tracked issue that opened the PR as `done`; that path also deletes the
+  issue's sessions, removes its worktree and clears the worktree/branch fields
+  like `finishMergedIssue`. Closing
+  the PR before the
   merge lands stops it. When `SecurityRisk` is `malicious`, `enqueueReviewFix`,
   `mergeReviewedPR` and `doMergePR` refuse and reply with the security block
   comment instead: a 👍 and an explicit merge command cannot override it.
@@ -812,10 +815,17 @@ user's own sessions are never listed or touched.
 The file-based stores also honour their own relocation variables:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and, for omp,
-`XDG_DATA_HOME`. For omp the default profile, named profiles under
+`XDG_DATA_HOME`. `PI_CONFIG_DIR` accepts an absolute path, `~/...` or a
+directory relative to home. For omp the default profile, named profiles under
 `profiles/*`, and the XDG layout are all searched by session id. Codex's
 `session_index.jsonl` row is removed with its rollout; its SQLite thread list is
 left to codex's own reconciliation, which sees the missing rollout.
+
+The file walks check the cleanup context, so the 20 s budget bounds them too, not
+just opencode's child process. The codex index is re-read immediately before its
+rename and the pass retries if another codex appended in between; a write that
+lands in the tiny window after that last read is still lost, so the index
+cleanup stays best effort.
 
 A failed CLI run must still say *why*. `runProcess` reports the plain exit as
 `agentExitError`: `coding agent exited N` plus the stderr tail when the CLI wrote
@@ -1185,8 +1195,8 @@ keeps tests quiet. Notable coverage:
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
 | `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped at `selfReviewMaxRounds` (3), one progress comment per repair round, remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, each one-off review session cleaned while the implement session survives, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 3 rounds, missing file, `autoReview` off) |
 | `triage_test.go` | mode normalization, plan/build routing, triage answer parsing, explicit plan requests, direct-build start, the one-off triage session being cleaned |
-| `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory, Codex's `session_index.jsonl` row) with unrelated ids kept, missing session stores treated as success, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
-| `session_cleanup_test.go` | done/cancel/closed-PR cleanup deletes every id in `SessionIDs`, rereads the store instead of a stale `doMerge` snapshot, clears both session fields, and a failing delete still leaves the phase at `done`/`cancelled` |
+| `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory, Codex's `session_index.jsonl` row) with unrelated ids kept, missing session stores treated as success, omp `PI_CONFIG_DIR` absolute/`~`/relative roots, a cancelled cleanup context stopping the walk, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
+| `session_cleanup_test.go` | done/cancel/closed-PR/reviewed-PR cleanup deletes every id in `SessionIDs`, rereads the store instead of a stale `doMerge` snapshot, clears both session fields, removes the finished worktree on the reviewed-PR path, and a failing delete still leaves the phase at `done`/`cancelled` |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |

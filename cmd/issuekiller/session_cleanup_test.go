@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -55,6 +57,45 @@ func cleanupTestAPI(t *testing.T) *AppContext {
 
 // A failed cleanup is a WARN, never a phase change: cancel already happened and
 // the state must still drop the session id.
+func TestFinishMergedPRCleansSessionsAndWorktree(t *testing.T) {
+	oldState := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = oldState })
+	app := cleanupTestAPI(t)
+	worktree := filepath.Join(treesDir(), "issue-30")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatalf("create worktree: %v", err)
+	}
+	app.Store.UpdateIssue("o/r", 30, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.PRNumber = 33
+		st.Branch = "agent/issue-30"
+		st.Worktree = worktree
+		trackSession(st, "sess-30")
+	})
+	runner := &cleanupRunner{}
+	withCleanupRunner(t, runner)
+
+	finishMergedPR(context.Background(), app, 33)
+
+	got := app.Store.Issue("o/r", 30)
+	if got.Phase != "done" {
+		t.Fatalf("phase = %q, want done", got.Phase)
+	}
+	if got.SessionID != "" || len(got.SessionIDs) != 0 {
+		t.Fatalf("session state = %q %v, want empty", got.SessionID, got.SessionIDs)
+	}
+	if got.Worktree != "" || got.Branch != "" {
+		t.Fatalf("worktree state = %q %q, want empty", got.Worktree, got.Branch)
+	}
+	if !slices.Equal(runner.ids, []string{"sess-30"}) {
+		t.Fatalf("cleaned ids = %v, want [sess-30]", runner.ids)
+	}
+	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
+		t.Fatalf("worktree %s still exists after the reviewed PR merged", worktree)
+	}
+}
+
 func TestDoCancelCleansSessionBestEffort(t *testing.T) {
 	app := cleanupTestAPI(t)
 	app.Store.UpdateIssue("o/r", 5, func(st *IssueState) {

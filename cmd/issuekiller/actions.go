@@ -1675,10 +1675,19 @@ func finishMergedPR(ctx context.Context, app *AppContext, number int) {
 		if st.PRNumber != number || st.Phase == "done" || st.Phase == "cancelled" {
 			continue
 		}
+		cleanIssueSessions(ctx, app, issueNumber)
+		if st.Worktree != "" {
+			removeWorktree(ctx, app.Local, st.Worktree, true)
+			deleteLocalBranch(ctx, app.Local, st.Branch)
+		}
 		app.Store.UpdateIssue(app.Repo.FullName, issueNumber, func(state *IssueState) {
 			state.Phase = "done"
 			state.BlockedReason = ""
 			state.BlockedByCI = false
+			state.SessionID = ""
+			state.SessionIDs = nil
+			state.Worktree = ""
+			state.Branch = ""
 		})
 		app.GH.SetAgentState(ctx, app.Repo.FullName, issueNumber, "")
 		app.Log.Info("merged PR %s#%d closes tracked issue #%d", app.Repo.FullName, number, issueNumber)

@@ -465,11 +465,15 @@ recorded for the task.
 
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` are honoured
-when set. For codex the matching `session_index.jsonl` row is removed as well;
-its SQLite thread list is left to codex's own reconciliation once the rollout is
-gone. A cleanup failure is logged as a warning and does not change the task
-phase. Once a task's session is gone, `@agent continue` starts a fresh session
-instead of resuming the old context.
+when set; `PI_CONFIG_DIR` may be absolute, `~/...` or relative to home. For
+codex the matching `session_index.jsonl` row is removed as well; the file is
+re-read before the rewrite and retried if another codex appended, though a
+last-moment append can still be lost. Its SQLite thread list is left to codex's
+own reconciliation once the rollout is gone. File cleanup checks its 20 s
+deadline during the walk, not only for opencode's subprocess. A cleanup failure
+is logged as a warning and does not change the task phase. Once a task's session
+is gone, `@agent continue` starts a fresh session instead of resuming the old
+context.
 
 Pi and omp read their model providers from their own config files, not from
 the daemon config: `~/.pi/agent/models.json` for Pi,
