@@ -85,7 +85,13 @@ labelled `enhancement` always plans; `mode: plan` always posts the plan and
   prove its work (`checks.json`), the daemon runs them and hands failures back;
   a red or stuck PR check goes back to the agent too, and only an exhausted
   budget parks the issue as `blocked`. A task parked by failed checks resumes by
-  itself once the PR's checks turn green. Before a PR opens, a read-only
+  itself once the PR's checks turn green. A plan or first implementation that a
+  network outage interrupted while the agent, a fetch or a listing was running
+  is retried automatically after 1, 2, 4 and 8 minutes (five attempts in all);
+  a failure after the work already landed (commit, push, PR creation) is not
+  replayed from the top. Only when the last attempt fails does it park as
+  `blocked`, and the failure notice is posted even if the lifecycle label cannot
+  be written. Before a PR opens, a read-only
   self-review of the branch runs in a fresh agent session; findings it raises
   are fixed automatically in one repair round, then re-reviewed and announced
   with a short progress comment on the issue — and the PR body says how many

@@ -645,10 +645,18 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	}
 	st := r.store.Issue(fullName, number)
 	statusID := st.StatusCommentID
-	if statusID == 0 && st.Phase == "blocked" {
+	if statusID == 0 && st.Phase == "blocked" && st.NetworkRetryStage == "" && !st.BlockNoticePending {
 		statusID = r.latestStatusCommentID(ctx, app, number)
 	}
-	if statusID != 0 && statusID == commentID {
+	// An armed network retry leaves the row blocked without a status comment on
+	// purpose: the newest bot comment is the plan the owner already approved,
+	// and a 👍 on it would restart the work immediately, bypassing both the
+	// backoff and the attempt budget. A notice still owed (the comment write
+	// failed) has the same problem: adopting the plan would restart the work
+	// and the retry scan would then drop the debt. The poll applies the same
+	// guard, but the reaction webhook is not always paired with a poll before
+	// it acts.
+	if st.NetworkRetryStage == "" && statusID != 0 && statusID == commentID {
 		if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
 			r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
 			return
@@ -860,7 +868,8 @@ func (r *Router) enqueueReview(ctx context.Context, app *AppContext, pr PullRequ
 // retryBlockedCI resumes a task that was parked because its pull request checks
 // failed, once those checks are green, and resumes a merge interrupted after
 // the phase moved to merging. Other blocked reasons (local checks, an
-// unreproducible bug, exhausted conflict rounds) stay parked for the user.
+// unreproducible bug, exhausted conflict rounds) stay parked for the user;
+// retryNetworkBlocked owns the network ones.
 func (r *Router) retryBlockedCI(ctx context.Context, app *AppContext) {
 	// Only tracked issues with a PR can be resumed, so the scan starts from
 	// state instead of listing the repo.
@@ -942,6 +951,160 @@ func (r *Router) repostMergePrompt(ctx context.Context, app *AppContext) {
 		}
 		r.log.Info("merge prompt for %s#%d was never posted; retried", app.Repo.FullName, number)
 	}
+}
+
+// retryNetworkBlocked resumes a plan or first implementation that a network
+// outage interrupted, and reposts a blocked notice whose write failed during
+// the same outage. It runs at the end of the poll, after the issue listing came
+// back, so GitHub is reachable again; the model endpoint may still be down,
+// which the next failure's backoff handles. Without this scan an outage left
+// the issue on agent:working with no comment for days, because blockIssue could
+// not write either the label or the notice (#88).
+func (r *Router) retryNetworkBlocked(ctx context.Context, app *AppContext) {
+	now := time.Now()
+	for _, number := range app.Store.IssueNumbers(app.Repo.FullName) {
+		st := r.store.Issue(app.Repo.FullName, number)
+		if st.NetworkRetryStage == "" && !st.BlockNoticePending {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
+		if r.jobPending(key) || r.jobPending(key+"#ci") {
+			// A retry job moves the phase to planning/implementing before it
+			// runs, so the phase check must not come first: clearing the armed
+			// retry while the job is alive would reset the attempt count when
+			// that same attempt fails and restart the budget from one.
+			continue
+		}
+		if st.Phase != "blocked" {
+			// A comment resumed the task, or it finished/cancelled: the retry
+			// bookkeeping belongs to the blocked phase only.
+			app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+				state.NetworkRetryStage = ""
+				state.NetworkRetries = 0
+				state.NetworkRetryAt = ""
+				state.BlockNoticePending = false
+			})
+			continue
+		}
+		switch {
+		case st.NetworkRetryStage != "" && st.NetworkRetries >= networkRetryAttempts:
+			r.stopNetworkRetry(ctx, app, number, st)
+		case st.NetworkRetryStage != "" && networkRetryDue(st, now):
+			r.enqueueNetworkRetry(app, number, st)
+		case st.BlockNoticePending:
+			r.repostBlockNotice(ctx, app, number, st)
+		}
+	}
+}
+
+// enqueueNetworkRetry queues the stage blockIssue recorded. The attempt counts
+// only when the key was actually reserved, so a duplicate job cannot spend a
+// retry that never runs.
+func (r *Router) enqueueNetworkRetry(app *AppContext, number int, st IssueState) {
+	stage := st.NetworkRetryStage
+	attempt := st.NetworkRetries + 1
+	queueStage := stagePlan
+	if stage == "work" {
+		queueStage = stageWork
+	}
+	key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
+	before := func() {
+		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+			state.NetworkRetries = attempt
+			state.NetworkRetryAt = time.Now().UTC().Add(networkRetryDelay(attempt)).Format(time.RFC3339)
+		})
+	}
+	job := func(jobCtx context.Context) {
+		current := r.store.Issue(app.Repo.FullName, number)
+		if current.Phase != "blocked" || current.NetworkRetryStage != stage {
+			return
+		}
+		issue, err := app.GH.GetIssue(jobCtx, app.Repo.FullName, number)
+		if err != nil {
+			// Leave the retry armed: the backoff set above covers this outage
+			// too, and the next scan tries again.
+			r.log.Warn("network retry for %s#%d stopped: get issue: %v", app.Repo.FullName, number, err)
+			return
+		}
+		if issue.State != "open" {
+			app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+				state.NetworkRetryStage = ""
+				state.NetworkRetries = 0
+				state.NetworkRetryAt = ""
+			})
+			return
+		}
+		trigger := Trigger{
+			Type:        "retry",
+			IssueNumber: number,
+			Sender:      r.agentLogin,
+			Key:         fmt.Sprintf("retry-%d", time.Now().UnixNano()),
+		}
+		if stage == "plan" {
+			doPlan(jobCtx, app, trigger, issue)
+			return
+		}
+		doImplement(jobCtx, app, trigger, issue, current)
+	}
+	if !r.enqueueBefore(app.Repo.FullName, key, queueStage, before, job) {
+		r.log.Debug("network retry for %s#%d skipped: a job already owns the key", app.Repo.FullName, number)
+	}
+}
+
+// stopNetworkRetry gives up after the budget: the owner gets the failure notice
+// and the awaiting-approval label, which invites a manual retry.
+func (r *Router) stopNetworkRetry(ctx context.Context, app *AppContext, number int, st IssueState) {
+	message := firstNonEmpty(strings.TrimSpace(st.BlockedReason), "the network did not come back")
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+		state.NetworkRetryStage = ""
+		state.NetworkRetries = 0
+		state.NetworkRetryAt = ""
+		state.BlockNoticePending = false
+	})
+	r.log.Warn("network retry for %s#%d gave up after %d attempts", app.Repo.FullName, number, networkRetryAttempts)
+	note := fmt.Sprintf(app.text(number, "error.retries_exhausted"), networkRetryAttempts)
+	finishBlockNotice(ctx, app, number, blockNoticeBody(app, number, note, message))
+}
+
+// repostBlockNotice repays a failure notice (and its label) that blockIssue
+// could not write while GitHub was unreachable.
+func (r *Router) repostBlockNotice(ctx context.Context, app *AppContext, number int, st IssueState) {
+	message := firstNonEmpty(strings.TrimSpace(st.BlockedReason), "the task failed")
+	if finishBlockNotice(ctx, app, number, blockNoticeBody(app, number, "", message)) {
+		r.log.Info("failure notice for %s#%d was never posted; retried", app.Repo.FullName, number)
+	}
+}
+
+// finishBlockNotice writes the label and the comment in the order the user
+// needs them and reports whether both landed. The comment is attempted even
+// when the label write fails: a 403, or a 422 when EnsureLabels could not
+// create agent:awaiting-approval, must not hide the failure from the owner.
+// The stored StatusCommentID dedupes a repost after a label-only failure, and a
+// 4xx response is not retried forever: a rejected label or comment stays
+// rejected until the permission or issue state is fixed, so the poll stops
+// instead of posting again every 30 s.
+func finishBlockNotice(ctx context.Context, app *AppContext, number int, body string) bool {
+	labelErr := app.GH.SetAgentState(ctx, app.Repo.FullName, number, awaitingLabel)
+	var commentErr error
+	if app.Store.Issue(app.Repo.FullName, number).StatusCommentID == 0 {
+		commentErr = postStatusComment(ctx, app, number, body)
+	}
+	retryLabel := labelErr != nil && !isClientError(labelErr)
+	retryComment := commentErr != nil && !isClientError(commentErr)
+	if retryLabel || retryComment {
+		markBlockNoticePending(app, number)
+	} else {
+		app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+			state.BlockNoticePending = false
+		})
+	}
+	return labelErr == nil && commentErr == nil
+}
+
+func markBlockNoticePending(app *AppContext, number int) {
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+		state.BlockNoticePending = true
+	})
 }
 
 // retryBlockedCIMergeJob is the job body shared by a CI-blocked retry and the
@@ -1522,9 +1685,14 @@ func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 				continue
 			}
 		}
-		if st.Phase == "blocked" {
+		// A network retry deliberately leaves the blocked row without a status
+		// comment. Adopting the newest bot comment here would find the plan the
+		// owner already approved and restart the work immediately, bypassing
+		// both the backoff and the attempt budget. A notice still owed has the
+		// same problem, so it must not resurrect the plan either.
+		if st.Phase == "blocked" && st.NetworkRetryStage == "" {
 			statusID := st.StatusCommentID
-			if statusID == 0 {
+			if statusID == 0 && !st.BlockNoticePending {
 				statusID = r.latestStatusCommentID(ctx, app, number)
 				if statusID != 0 {
 					app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
@@ -2435,6 +2603,7 @@ func (r *Router) PollOnce(ctx context.Context, fullName string) {
 	r.checkPRFeedback(ctx, app)
 	r.retryBlockedCI(ctx, app)
 	r.repostMergePrompt(ctx, app)
+	r.retryNetworkBlocked(ctx, app)
 	r.log.Debug("poll %s: handled %d new comments", fullName, freshComments)
 	app.Store.UpdateMeta(fullName, func(meta *RepoMeta) {
 		meta.LastPollAt = nowISO()

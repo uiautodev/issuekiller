@@ -88,8 +88,9 @@ var scaffoldZH = map[string]string{
 	"bug.abort.title": "### 🤖 没有复现这个 bug",
 	"bug.abort.hint":  "确认后可以回复 `@%s ok <补充信息>` 或 `@%s continue` 继续。",
 
-	"error.title": "### 🤖 流程出错",
-	"error.hint":  "给这条评论加 👍 或回复 `@%s continue` 继续。",
+	"error.title":             "### 🤖 流程出错",
+	"error.hint":              "给这条评论加 👍 或回复 `@%s continue` 继续。",
+	"error.retries_exhausted": "连续 %d 次尝试都没能连上网络，先停在这里。",
 
 	"review.empty_summary":    "(没有给出总结)",
 	"review.inline_title":     "### 行内意见",
@@ -218,8 +219,9 @@ var scaffoldEN = map[string]string{
 	"bug.abort.title": "### 🤖 Could not reproduce the bug",
 	"bug.abort.hint":  "Reply `@%s ok <details>` or `@%s continue` to proceed.",
 
-	"error.title": "### 🤖 Something went wrong",
-	"error.hint":  "Add 👍 to this comment or reply `@%s continue` to continue.",
+	"error.title":             "### 🤖 Something went wrong",
+	"error.hint":              "Add 👍 to this comment or reply `@%s continue` to continue.",
+	"error.retries_exhausted": "Gave up after %d attempts because the network did not come back.",
 
 	"review.empty_summary":    "(no summary provided)",
 	"review.inline_title":     "### Inline findings",

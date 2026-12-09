@@ -31,6 +31,14 @@ func isStatus(err error, status int) bool {
 	return ok && apiErr.Status == status
 }
 
+// isClientError reports whether err is a 4xx API response. Retrying those on a
+// timer does not help: a rejected credential or a missing label stays rejected
+// while the failure notice is what the owner needs to see.
+func isClientError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	return ok && apiErr.Status >= 400 && apiErr.Status < 500
+}
+
 type User struct {
 	Login string `json:"login"`
 	ID    int64  `json:"id"`
@@ -626,8 +634,6 @@ func (g *GH) EnsureLabels(ctx context.Context, fullName string) {
 	}
 }
 
-// SetAgentState puts exactly one lifecycle label on the issue, or none, and
-// leaves every other label untouched.
 // IssueLabels lists the labels currently on an issue.
 func (g *GH) IssueLabels(ctx context.Context, fullName string, number int) ([]Label, error) {
 	var labels []Label
@@ -638,38 +644,57 @@ func (g *GH) IssueLabels(ctx context.Context, fullName string, number int) ([]La
 // SetAgentState enforces exactly one lifecycle label. It reads the current
 // labels first: re-applying a state that is already set must not delete and
 // re-add the label, which GitHub shows as visible churn in the issue timeline.
-func (g *GH) SetAgentState(ctx context.Context, fullName string, number int, label string) {
+// The returned error is the first write that failed, so a caller that must know
+// whether the issue now shows the right state (blockIssue) can retry later.
+func (g *GH) SetAgentState(ctx context.Context, fullName string, number int, label string) error {
 	labels, err := g.IssueLabels(ctx, fullName, number)
 	if err != nil {
 		// A read failure must not leave a stale label behind.
-		g.setAgentStateUnconditional(ctx, fullName, number, label)
-		return
+		return g.setAgentStateUnconditional(ctx, fullName, number, label)
 	}
 	present := make(map[string]bool, len(labels))
 	for _, item := range labels {
 		present[item.Name] = true
 	}
+	var firstErr error
 	for _, name := range []string{awaitingLabel, workingLabel} {
 		if name == label || !present[name] {
 			continue
 		}
-		_ = g.do(ctx, http.MethodDelete, fmt.Sprintf("/repos/%s/issues/%d/labels/%s", fullName, number, url.PathEscape(name)), nil, nil)
+		// A label another writer already removed is not a failure: the desired
+		// state is what matters, not who got there first.
+		err := g.do(ctx, http.MethodDelete, fmt.Sprintf("/repos/%s/issues/%d/labels/%s", fullName, number, url.PathEscape(name)), nil, nil)
+		if err != nil && !isStatus(err, http.StatusNotFound) && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if label != "" && !present[label] {
-		_ = g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/labels", fullName, number), map[string][]string{"labels": {label}}, nil)
+		err := g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/labels", fullName, number), map[string][]string{"labels": {label}}, nil)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 // setAgentStateUnconditional is the pre-idempotent behaviour, used only when
 // the current labels cannot be read.
-func (g *GH) setAgentStateUnconditional(ctx context.Context, fullName string, number int, label string) {
+func (g *GH) setAgentStateUnconditional(ctx context.Context, fullName string, number int, label string) error {
+	var firstErr error
 	for _, name := range []string{awaitingLabel, workingLabel} {
-		_ = g.do(ctx, http.MethodDelete, fmt.Sprintf("/repos/%s/issues/%d/labels/%s", fullName, number, url.PathEscape(name)), nil, nil)
+		err := g.do(ctx, http.MethodDelete, fmt.Sprintf("/repos/%s/issues/%d/labels/%s", fullName, number, url.PathEscape(name)), nil, nil)
+		if err != nil && !isStatus(err, http.StatusNotFound) && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if label == "" {
-		return
+		return firstErr
 	}
-	_ = g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/labels", fullName, number), map[string][]string{"labels": {label}}, nil)
+	err := g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/labels", fullName, number), map[string][]string{"labels": {label}}, nil)
+	if err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 // SetSecurityRiskLabel adds or removes the security label. The label is not a

@@ -69,7 +69,11 @@ flowchart LR
   session id 也会清空，所以已完成的任务再 `@agent continue` 会从新会话开始。
 - **自己验证、自己修 CI。** 编码 agent 写下 `checks.json`，daemon 负责跑；失败、
   CI 变红或卡住都回到 agent 手里，轮次用完才停在 `blocked`。因 CI 失败停下的
-  任务，等 PR 检查转绿后会自动重试合并。开 PR 之前，还会用一个独立的 agent session
+  任务，等 PR 检查转绿后会自动重试合并。网络中断打断规划或首次实现时，只有
+  agent、fetch、list 这类还没产出结果的步骤会按 1/2/4/8 分钟退避自动重试
+  （连同首次共 5 次尝试），已经落地后的失败（commit、push、建 PR）不会从头
+  重跑；全都失败才停在 `blocked` 等你，而且即使生命周期 label 写不上，失败
+  通知也会发出来。开 PR 之前，还会用一个独立的 agent session
   只读地自检这次改动；自检发现的问题会自动修 1 轮（修完重新自检，
   并在 issue 里留一条进度评论），修了几轮、还剩什么写在 PR 正文里。
   重启后也会恢复已进入 `merging` 阶段但中断的合并（每个 PR 每次运行最多恢复一次），

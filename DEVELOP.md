@@ -163,6 +163,7 @@ dependencies.
 | `config.go` | config parsing, normalization, per-repo defaults |
 | `router.go` | event handling, commands, state machine, job scheduler (`plan`/`work`/`ci` queues), startup scan |
 | `actions.go` | the stages: plan, implement, revise, CI settle, merge, and their helpers |
+| `retry.go` | network-failure classification, the resume-after-outage backoff and which stage may be retried |
 | `security.go` | deterministic diff scan for malicious PRs: risk levels, pattern/path rules, merging the agent's `security` verdict, refusal comments |
 | `checks.go` | `checks.json` detection/loading/execution and the summary line |
 | `gh.go` | GitHub REST client: issues, comments, PRs, labels, reviews, check runs, workflow runs/jobs, hooks, tags, commits, releases, asset uploads; token resolution and the 401 refresh retry |
@@ -202,8 +203,14 @@ task has created; codex opens a new thread per stage, so cleanup deletes the
 whole list), `Branch`, `Worktree`, `PRNumber`, `PRURL`,
 `PRCommentID` (the 👍 target), `StatusCommentID` (the last “needs you”
 comment, also a 👍 target), `MergePromptPending` (a green CI gate whose merge
-invitation the API refused; the poll reposts it), `Checks`, `Screenshots`,
-`BlockedReason`,
+invitation the API refused; the poll reposts it), `NetworkRetryStage`/
+`NetworkRetries`/`NetworkRetryAt` (a plan or first implementation a network
+outage interrupted; the poll resumes it with a bounded backoff),
+`BlockNoticePending` (the API refused the failure label or comment; the poll
+reposts them; a 4xx label or comment error is not retried forever, because a
+rejected request never delivers the notice; both sets of retry fields are
+cleared when the stage succeeds or parks itself outside the network path),
+`Checks`, `Screenshots`, `BlockedReason`,
 `ProcessedComments`/`ProcessedFeedback`, `MergedAt`/`CancelledAt`,
 `ReviewedSHA` (the PR head an automatic review already covered; a pull
 request tracked only for review keeps phase empty — it is not an issue),
@@ -228,7 +235,7 @@ removed as spam never leaves a row nobody can settle.
 | `implementing` | coding agent running in the issue worktree | `doImplement` / `doRevise` |
 | `pr_open` | PR open, waiting for the merge command (CI may be settling/repairing) | `doImplement` / `doRevise` / `settleCIGate` |
 | `merging` | merge command accepted, re-checking CI | `doMerge` |
-| `blocked` | needs a human: failed checks, exhausted repair budget, missing worktree, unreproducible bug | several stages |
+| `blocked` | needs a human: failed checks, exhausted repair budget, missing worktree, unreproducible bug — but a network retry still pending is `blocked` in state while it keeps `agent:working` and resumes on its own | several stages |
 | `done` | squash-merged, issue closed, worktree and agent session removed | `doMerge` |
 | `cancelled` | issue closed by a human; PR closed, worktree and agent session removed | `HandleClosed` / `doCancel` |
 
@@ -392,17 +399,27 @@ Other rules:
   marks a tracked issue that opened the PR as `done`. Its session/worktree
   cleanup is queued on a dedicated cleanup worker, after that issue's work and CI
   jobs; the merge job never removes a worktree an active CI repair still uses.
-  Closing
-  the PR before the
-  merge lands stops it. When `SecurityRisk` is `malicious`, `enqueueReviewFix`,
+  Closing the PR before the merge lands stops it. When `SecurityRisk` is
+  `malicious`, `enqueueReviewFix`,
   `mergeReviewedPR` and `doMergePR` refuse and reply with the security block
   comment instead: a 👍 and an explicit merge command cannot override it.
 - Reaction events are not always delivered, so `checkReactions` (30 s poller)
   re-checks 👍 on the plan comment, the PR announcement, the review prompt and
   a blocked task's status comment; reviewed PRs are not in a task phase, so the
   review check runs for any tracked issue with a stored `ReviewCommentID`.
-  `checkReactions`, `checkPRFeedback`, `retryBlockedCI` and `repostMergePrompt`
-  walk `Store.IssueNumbers` instead of listing every open issue: with 7 repos the
+  While `NetworkRetryStage` is set, the blocked-status branch is skipped: the
+  row has no status comment on purpose, and adopting the newest bot comment
+  would find the approved plan and bypass the backoff and attempt budget. A
+  `BlockNoticePending` debt also skips the adoption when there is no stored
+  status id, because the newest comment is still that plan and restarting the
+  work would drop the notice. A stored `StatusCommentID` (a notice that landed
+  but whose label failed) is still a valid retry target.
+  `HandleReaction` applies the same guard: the reaction webhook can arrive
+  before the next poll, and the stored status id may also be stale, so neither
+  path may consume a 👍 while the retry is armed or a notice is owed.
+  `checkReactions`, `checkPRFeedback`, `retryBlockedCI`, `repostMergePrompt` and
+  `retryNetworkBlocked` walk `Store.IssueNumbers` instead of listing every open
+  issue: with 7 repos the
   listing alone cost ~3200 requests/hour, the token hit its 5000/h core limit,
   and for the rest of that hour polls returned 403 so a 👍 stayed invisible.
 - The bot answers instead of staying silent. 👀 means "seen": every approver
@@ -715,7 +732,9 @@ terminal phase and flag: every non-CI outcome clears `BlockedByCI`, while a CI
 re-block keeps it set for the next retry. A PR closed without merging while the
 issue is still open cancels and cleans up the task instead of leaving a `done`
 open issue for `wasReopened` to restart. Other blocked reasons (local checks, an
-unreproducible bug, exhausted conflict rounds) never resume on their own.
+unreproducible bug, exhausted conflict rounds) never resume on their own; a
+network outage during planning or the first implementation is the one exception
+(`retryNetworkBlocked`, §13).
 
 ## 10. Checks, manifest and screenshots
 
@@ -898,6 +917,47 @@ resume. The default threshold is a constant, not its own config key; only the
 review scales it from `reviewTimeoutMin`. claude (`--output-format
 json` writes one record at exit) and codex
 stay exempt: for them a long generation looks exactly like a hang.
+
+**A network outage is retried, not parked.** `blockIssue` separates a
+connectivity failure (`isNetworkFailure`: typed `url.Error`/`net.Error`/
+`DNSError`, the syscall errnos, and the markers the CLIs print such as
+`ETIMEDOUT`, `Unable to connect` or `no such host`) from a failure of the work.
+A wrapped `context.DeadlineExceeded` is checked after `*url.Error` and before
+`net.Error`, so the job deadline is never mistaken for an outage while a real
+HTTP timeout still retries.
+Only the two long first-pass stages qualify: `planning` resumes the plan and
+`implementing` without a PR resumes the implementation; a revise carries
+feedback that lives only in the trigger, and a merge has a PR that
+`retryBlockedCI` already watches. The failed step must also be replayable
+without repeating work that already landed: the agent, fetch and list steps
+qualify, while a `commit:`, `push:`, `create PR:`, `self-review repair:` or
+`post plan:` failure is parked normally instead of spending five full
+implementation runs on a worktree that already contains the fix. The row is
+stored as `blocked` with
+`NetworkRetryStage`/`NetworkRetries`/`NetworkRetryAt` but keeps
+`agent:working`, and the poll's `retryNetworkBlocked` re-enqueues the stage
+after 1, 2, 4 and 8 minutes — five attempts in all. The poll checks that no job
+owns the issue key before treating a non-blocked phase as stale: a running
+retry moves the phase to `planning`/`implementing`, and clearing its counters
+there would reset the budget on every attempt that outlived one 30 s tick. A
+cancelled job is never retried, and a stage timeout is not a network failure. When the budget runs out
+the scan clears the fields and posts the usual failure notice with the attempt
+count, plus `agent:awaiting-approval` so a manual `continue` can retry. A retry
+that succeeds or parks itself (failed local checks, an unreproducible bug, a
+CI-blocked PR) clears `NetworkRetryStage`/`NetworkRetries`/`NetworkRetryAt` and
+`BlockNoticePending` at that transition: only the network scan may re-enqueue,
+so a non-network outcome is never mistaken for the outage returning.
+
+`blockIssue` also remembers a notice it could not write: `BlockNoticePending`
+makes the poll repost the label and the failure comment. Without it an API
+outage left an issue on `agent:working` with no comment to answer for days —
+the state and the label disagreed, and nothing was retried (#88). The comment
+is posted even when the label write fails: a 403, or a 422 when `EnsureLabels`
+could not create `agent:awaiting-approval`, must not hide the failure from the
+owner. A stored `StatusCommentID` makes a repost retry only the missing label
+instead of duplicating the comment. A 4xx label or comment response is treated
+as permanent so the poll does not repeat it every 30 s forever: a rejected
+request will never deliver the notice by retrying it.
 
 ## 14. Config
 
@@ -1216,9 +1276,10 @@ keeps tests quiet. Notable coverage:
 | `approve_phase_test.go` | 👍 and merge move the phase as soon as they are accepted |
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
 | `reactions_test.go` | polled 👍 on the review prompt (approver only, consumed once) |
-| `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries |
+| `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries, an armed network retry is not bypassed by the approved plan's 👍 through either the poll or the reaction webhook, and neither path adopts the plan while a failure notice is still owed |
 | `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age, and a reviewed row is dropped by the poll and by the startup scan once its PR is closed while an unlisted row is kept |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
+| `retry_test.go` | network-failure classification (typed errors, CLI markers, cancellation, a wrapped job deadline and stage timeout excluded, a real HTTP timeout retried), the capped backoff, the plan/work-only and replayable-step rules, `blockIssue` arming a retry with `agent:working` and no comment vs. posting the notice for a real failure, the `BlockNoticePending` debt when the comment write fails transiently vs. a permanent 4xx left alone, the notice still posted when the label write is rejected, a label-only retry that does not duplicate the comment, the retry scan spinning up and backing off, leaving a running retry's counters alone, stopping at the budget, dropping stale bookkeeping, and clearing the retry when a job parks on failed checks or a CI block |
 | `router_ci_test.go` | the CI queue does not block work; cancel stops CI jobs; the settle job owns the lifecycle label; a merge prompt the settle could not post is remembered and the poll reposts it once, clearing the debt |
 | `gh_test.go` | label transitions and GitHub helpers, `transientGitHubError` (network and 5xx retried, 401/403 and a missing token not), `retryStartup` stopping at a rejected credential |
 | `release_test.go` | version tag parsing, bump rules, commit classification, due check (calendar days and configured time), slot wake-up time (vs. the hourly cap), time parsing/defaults, release request body, disabled/not-due/no-commit skips |
@@ -1282,6 +1343,14 @@ green unit check does not cover the UI; skipping this step is not allowed.
 - Never run two agents in one worktree: the merge path waits for the CI job,
   cancel/close waits for both queues, and `finishMergedPR` queues its cleanup
   behind the issue's work/CI jobs instead of deleting under them.
+- A network outage is not a task failure: `blockIssue` arms a plan/work retry
+  instead of parking the issue, but only for steps that can be replayed without
+  repeating landed work; the row keeps `agent:working` until the budget is
+  spent, and any label or notice the API refused stays owed in
+  `BlockNoticePending` for the poll (the comment is posted even when the label
+  is rejected, and a 4xx label or comment response is permanent, not retried
+  forever). A retry that succeeds or parks itself clears that bookkeeping,
+  so only a real network failure is resumed.
 - A prompt placeholder (`{{NAME}}`) must exist in the prompt and be provided by
   the caller, or the agent sees the raw token.
 - Prompts are embedded (`prompts/embed.go`); a new file must match `*.md` and be
@@ -1316,6 +1385,7 @@ green unit check does not cover the UI; skipping this step is not allowed.
 | queue stages, worker counts, job keys, cancel/wait rules | §7 |
 | a stage’s steps or post conditions | §8 |
 | the CI gate, stuck detection, repair loop, `ci_fix` prompt, CI auto-resume | §9 |
+| network-outage retry, `blockIssue` notice debt, `retryNetworkBlocked` | §5, §6, §9, §13, §17 and §18 |
 | conflict detection, `conflict_fix` prompt, merge retry rules | §8 and §9 |
 | `checks.json` / `result.json` / screenshot rules | §10 |
 | new GitHub endpoints, labels, hook events | §11 |
