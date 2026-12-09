@@ -73,10 +73,13 @@ func TestTriagePromptAsksForOneWord(t *testing.T) {
 		t.Fatal(err)
 	}
 	flat := strings.Join(strings.Fields(text), " ")
-	for _, want := range []string{"READ ONLY", "`plan` or `build`", "exactly one word"} {
+	for _, want := range []string{"READ ONLY", "`plan` or `build`", "exactly one word", "Choose `build` by default"} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("triage prompt is missing %q", want)
 		}
+	}
+	if strings.Contains(flat, "When in doubt") {
+		t.Error("triage prompt is still conservative instead of building by default")
 	}
 }
 

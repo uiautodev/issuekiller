@@ -271,14 +271,16 @@ back to English while the agent still writes in the chosen language.
 
 | value | behaviour |
 | --- | --- |
+| `auto` (default) | implement by default: the coding agent triages the issue and only a request too vague to start, one that explicitly asks to plan first, or one labelled `enhancement` gets a plan comment |
 | `plan` | always post a plan comment and wait for approval |
 | `build` | implement immediately, without a plan comment |
-| `auto` (default) | the coding agent triages the issue: a detailed or simple request goes straight to implementation, a vague one, one with several reasonable implementations, or one that explicitly asks to plan first gets a plan comment |
 
-Triage is read-only and uses `planTimeoutMin`. A failed or unreadable triage
-falls back to the plan, so an issue never gets stuck; in `auto` an explicit
-“先 plan” / “plan first” comment also forces the plan. Unknown values are
-rejected when the config loads. `bug`-labelled issues always skip the plan.
+Triage is read-only and uses `planTimeoutMin`. In `auto` the `enhancement`
+label forces the plan without spending a triage run, and a “先 plan” / “plan
+first” comment does the same. A failed or unreadable triage builds directly
+instead of waiting for an approval nobody asked for, so an issue never gets
+stuck. Unknown values are rejected when the config loads. `bug`-labelled issues
+always skip the plan and win over `enhancement`.
 
 Per-repo overrides: the `repos` object form can set `codingAgent`, `model`,
 `approvers`, `worktreeRoot`, `language`, `mode`, `autoReview`, or a `release`

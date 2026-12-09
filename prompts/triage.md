@@ -8,10 +8,10 @@ Issue:
 Comments:
 {{COMMENTS}}
 
-Read AGENTS.md if present and only the code this issue could touch. Judge whether the request needs a plan comment before coding.
+Read AGENTS.md if present and only the code this issue could touch. Judge whether the request is too vague to implement without a plan comment.
 
-Choose `build` when the request is detailed enough to implement as written: the affected behaviour or files are clear, the change is small or mechanical, and there is one obvious reasonable implementation.
+Choose `build` by default: implement the request as written whenever you can tell what should change, even when several reasonable implementations exist.
 
-Choose `plan` when the description is vague, several reasonable implementations exist, the change is broad or risky, or the requester explicitly asks to plan first. When in doubt, choose `plan`.
+Choose `plan` only when the request is too vague to start — you cannot tell what should change — or the requester explicitly asks to plan first.
 
 Reply with exactly one word: `plan` or `build`. No punctuation, no explanation.
