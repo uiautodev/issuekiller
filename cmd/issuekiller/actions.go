@@ -1605,6 +1605,8 @@ type selfReviewSteps struct {
 	// repair applies the findings in the implement session, reruns the checks
 	// and commits the result.
 	repair func(ctx context.Context, instructions string) ([]CheckResult, bool, error)
+	// maxRounds overrides selfReviewMaxRounds in tests; zero keeps the real cap.
+	maxRounds int
 }
 
 // selfReviewNeedsFix reports whether the self-check asks for a repair round:
@@ -1627,6 +1629,10 @@ const selfReviewMaxRounds = 1
 // review that fails to produce review.json only sets Missing: the self-check is
 // a quality gate, not a task, so it must never keep the PR from being opened.
 func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome {
+	maxRounds := steps.maxRounds
+	if maxRounds <= 0 {
+		maxRounds = selfReviewMaxRounds
+	}
 	out := selfReviewOutcome{Attempted: true, ChecksOK: true, FinalOK: true}
 	review, ok := steps.review(ctx)
 	if !ok {
@@ -1635,7 +1641,7 @@ func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome
 		return out
 	}
 	out.Final = review
-	for out.Rounds < selfReviewMaxRounds && selfReviewNeedsFix(out.Final) {
+	for out.Rounds < maxRounds && selfReviewNeedsFix(out.Final) {
 		out.Applied = true
 		out.Rounds++
 		checks, checksOK, err := steps.repair(ctx, selfReviewInstructions(out.Final))

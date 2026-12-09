@@ -101,6 +101,9 @@ func TestRunSelfReviewRepairsOnceWhenTheRecheckApproves(t *testing.T) {
 func TestRunSelfReviewStopsRepairingWhenTheRecheckApproves(t *testing.T) {
 	reviews, repairs := 0, 0
 	out := runSelfReview(context.Background(), selfReviewSteps{
+		// A budget larger than one round proves the loop stops because the
+		// re-check approved, not because the cap was reached.
+		maxRounds: 3,
 		review: func(context.Context) (reviewResult, bool) {
 			reviews++
 			if reviews <= 1 {
@@ -114,7 +117,7 @@ func TestRunSelfReviewStopsRepairingWhenTheRecheckApproves(t *testing.T) {
 		},
 	})
 	if reviews != 2 || repairs != 1 {
-		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1", reviews, repairs)
+		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1: the approved re-check stops a 3-round budget early", reviews, repairs)
 	}
 	if !out.Applied || out.Rounds != 1 || selfReviewNeedsFix(out.Final) {
 		t.Fatalf("outcome = %+v", out)
