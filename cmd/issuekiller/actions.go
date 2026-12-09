@@ -553,9 +553,9 @@ func parseTriageVerdict(text string) (string, bool) {
 // shouldBuildDirectly runs the read-only auto-mode triage: true means the issue
 // is clear enough to implement without a plan comment. Only a triage that
 // explicitly answers `plan` (or a human comment asking to plan first) keeps the
-// approval gate. Every failure returns true so a broken or unreadable triage
-// builds directly instead of parking the issue behind an approval nobody asked
-// for.
+// approval gate. A failed or unreadable triage builds directly, but a failure to
+// read the comments keeps the plan: without them an explicit "plan first"
+// request could be missed.
 func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) bool {
 	number := issue.Number
 	if issueCancelled(app, number) {
@@ -563,8 +563,8 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	}
 	comments, err := app.GH.ListComments(ctx, app.Repo.FullName, number)
 	if err != nil {
-		app.Log.Warn("triage %s#%d: list comments: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		app.Log.Warn("triage %s#%d: list comments: %v; planning to keep an explicit request", app.Repo.FullName, number, err)
+		return false
 	}
 	if explicitPlanRequest(comments) {
 		app.Log.Info("triage %s#%d: a comment asks for a plan first", app.Repo.FullName, number)

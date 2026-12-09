@@ -1224,6 +1224,17 @@ func (r *Router) startIssueFirstStage(ctx context.Context, app *AppContext, trig
 	r.startPlanOrBuild(ctx, app, trigger, issue)
 }
 
+// buildReason names the actual trigger for skipping the plan. Build mode does
+// it regardless of labels, while auto only reaches here after triage chose
+// build; printing "no enhancement label" in both cases would be misleading.
+func buildReason(app *AppContext) string {
+	mode := effectiveIssueMode(app.Repo.Mode)
+	if mode == modeBuild {
+		return "mode=build"
+	}
+	return fmt.Sprintf("mode=%s, triage chose build", mode)
+}
+
 // startBuild queues an issue straight to the work pool, skipping the plan and
 // its approval comment. The phase moves before the job waits for a worker so a
 // poller cannot start a second first stage in the meantime.
@@ -1231,7 +1242,7 @@ func (r *Router) startBuild(ctx context.Context, app *AppContext, fullName strin
 	if issueCancelled(app, number) {
 		return
 	}
-	app.Log.Info("issue %s#%d builds without a plan (mode=%s, no %s label)", fullName, number, effectiveIssueMode(app.Repo.Mode), enhancementLabel)
+	app.Log.Info("issue %s#%d builds without a plan (%s)", fullName, number, buildReason(app))
 	app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
 		state.Phase = "implementing"
 	})

@@ -411,6 +411,57 @@ func TestFirstStageRouting(t *testing.T) {
 	}
 }
 
+// A failed comment read is not a triage verdict: without the comments an
+// explicit "plan first" request could be missed, so keep the plan.
+func TestTriageCommentReadFailureKeepsThePlan(t *testing.T) {
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("{}"))
+	})
+	store := newTestStore(t)
+	app := &AppContext{
+		Cfg:        &Config{PlanTimeout: time.Minute},
+		Repo:       RepoConfig{FullName: "o/r", Name: "r", CodingAgent: "opencode", Mode: modeAuto},
+		GH:         gh,
+		Store:      store,
+		Log:        NewSilentLogger(),
+		AgentLogin: "bot",
+	}
+	runner := &fakeRunner{text: "build"}
+	oldRunner := runnerFor
+	runnerFor = func(string) (CodingRunner, error) { return runner, nil }
+	t.Cleanup(func() { runnerFor = oldRunner })
+
+	issue := Issue{Number: 1, Title: "t", Body: "b"}
+	got := (&Router{}).firstStage(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "comments-fail"}, issue)
+	if got != stagePlan {
+		t.Fatalf("firstStage with unreadable comments = %v, want %v", got, stagePlan)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("triage calls = %d, want 0", runner.calls)
+	}
+}
+
+func TestBuildReasonNamesTheTrigger(t *testing.T) {
+	cases := []struct {
+		mode string
+		want string
+	}{
+		{modeBuild, "mode=build"},
+		{modeAuto, "mode=auto, triage chose build"},
+		{"", "mode=auto, triage chose build"},
+	}
+	for _, c := range cases {
+		app := &AppContext{Repo: RepoConfig{Mode: c.mode}}
+		if got := buildReason(app); got != c.want {
+			t.Errorf("buildReason(mode=%q) = %q, want %q", c.mode, got, c.want)
+		}
+	}
+}
+
 // A bug is reproduced before anything else: the enhancement label must not turn
 // it into a plan, and no triage run is spent on it.
 func TestBugLabelWinsOverEnhancement(t *testing.T) {
