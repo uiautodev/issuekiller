@@ -330,11 +330,11 @@ The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to
 the implementation session, fixed, re-checked and committed; that repair loop
-runs at most 3 rounds (`selfReviewMaxRounds`) and stops as soon as a re-check
+runs at most 1 round (`selfReviewMaxRounds`) and stops as soon as a re-check
 approves. Each round posts a short progress note on the issue thread, so the
 owner can tell the self-check is working before the PR exists. Budget for the
-worst case: 4 self-reviews (each `planTimeoutMin`) plus
-3 repair rounds, and every repair reruns `runChecksWithFixes`, which may add up
+worst case: 2 self-reviews (each `planTimeoutMin`) plus
+1 repair round, and every repair reruns `runChecksWithFixes`, which may add up
 to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
 therefore occupy the implement worker for hours; the `implementParallel` worker
 count is what keeps such an issue from stalling the rest of the queue. The PR
