@@ -9,13 +9,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // cleanupRunner records the session ids cleanSession passes on, and can fail
 // like a CLI that refuses to delete its history.
 type cleanupRunner struct {
-	ids []string
-	err error
+	ids     []string
+	err     error
+	cleaned chan string
 }
 
 func (r *cleanupRunner) ID() string { return "fake" }
@@ -26,6 +28,9 @@ func (r *cleanupRunner) Run(context.Context, RunnerOptions) (RunnerResult, error
 
 func (r *cleanupRunner) CleanSession(_ context.Context, sessionID string) error {
 	r.ids = append(r.ids, sessionID)
+	if r.cleaned != nil {
+		r.cleaned <- sessionID
+	}
 	return r.err
 }
 
@@ -93,6 +98,102 @@ func TestFinishMergedPRCleansSessionsAndWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(worktree); !os.IsNotExist(err) {
 		t.Fatalf("worktree %s still exists after the reviewed PR merged", worktree)
+	}
+}
+
+func TestFinishMergedPRQueuesCleanupWhenRouterPresent(t *testing.T) {
+	oldState := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = oldState })
+	app := cleanupTestAPI(t)
+	worktree := filepath.Join(treesDir(), "issue-31")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatalf("create worktree: %v", err)
+	}
+	app.Store.UpdateIssue("o/r", 31, func(st *IssueState) {
+		st.Phase = "blocked"
+		st.PRNumber = 33
+		st.Branch = "agent/issue-31"
+		st.Worktree = worktree
+		trackSession(st, "sess-31")
+	})
+	runner := &cleanupRunner{}
+	withCleanupRunner(t, runner)
+	queued := 0
+	app.EnqueueCleanup = func(number int) {
+		queued = number
+	}
+
+	finishMergedPR(context.Background(), app, 33)
+
+	if queued != 31 {
+		t.Fatalf("queued cleanup for #%d, want #31", queued)
+	}
+	if got := app.Store.Issue("o/r", 31); got.Phase != "done" {
+		t.Fatalf("phase = %q, want done", got.Phase)
+	}
+	// The queued cleanup owns the deletion; finishing the marker must not have
+	// touched the session or worktree yet.
+	if got := app.Store.Issue("o/r", 31); got.SessionID != "sess-31" {
+		t.Fatalf("session = %q, want it kept for the queued cleanup", got.SessionID)
+	}
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("worktree removed before the cleanup job ran: %v", err)
+	}
+	if len(runner.ids) != 0 {
+		t.Fatalf("session deleted before the cleanup job ran: %v", runner.ids)
+	}
+
+	finishIssueCleanup(context.Background(), app, 31)
+	got := app.Store.Issue("o/r", 31)
+	if got.SessionID != "" || len(got.SessionIDs) != 0 || got.Worktree != "" || got.Branch != "" {
+		t.Fatalf("state after cleanup = %+v", got)
+	}
+	if !slices.Equal(runner.ids, []string{"sess-31"}) {
+		t.Fatalf("cleaned ids = %v, want [sess-31]", runner.ids)
+	}
+}
+
+func TestCleanupSettlerWaitsForCIJob(t *testing.T) {
+	app := cleanupTestAPI(t)
+	app.Store.UpdateIssue("o/r", 5, func(st *IssueState) {
+		st.Phase = "done"
+		trackSession(st, "sess-5")
+	})
+	runner := &cleanupRunner{cleaned: make(chan string, 1)}
+	withCleanupRunner(t, runner)
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1},
+		map[string]*AppContext{"o/r": app}, "bot", app.Store, NewSilentLogger())
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	if !router.enqueue("o/r", "o/r#5#ci", stageCI, func(context.Context) {
+		close(started)
+		<-release
+	}) {
+		t.Fatal("could not start the fake CI job")
+	}
+	<-started
+	app.EnqueueCleanup(5)
+
+	select {
+	case id := <-runner.cleaned:
+		t.Fatalf("cleanup ran %s while the CI job was active", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	router.waitInactive(context.Background(), "o/r#5#ci", 2*time.Second)
+
+	select {
+	case id := <-runner.cleaned:
+		if id != "sess-5" {
+			t.Fatalf("cleaned %q, want sess-5", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not run after the CI job finished")
+	}
+	if got := app.Store.Issue("o/r", 5); got.SessionID != "" || len(got.SessionIDs) != 0 {
+		t.Fatalf("session state = %q %v, want empty", got.SessionID, got.SessionIDs)
 	}
 }
 

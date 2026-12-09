@@ -30,6 +30,9 @@ type AppContext struct {
 	// implementation slot is released immediately. Nil when there is no router
 	// (tests).
 	EnqueueCI func(number int)
+	// EnqueueCleanup schedules a finished issue's session/worktree cleanup on
+	// its own queue, after any active work or CI job for that issue.
+	EnqueueCleanup func(number int)
 }
 
 // Env rebuilds the child-process environment with the current token. The bot
@@ -255,17 +258,79 @@ func rememberIssueSession(app *AppContext, number int, sessionID string) {
 	})
 }
 
-// cleanSessions deletes every distinct id, ignoring failures per session.
+// cleanSessions deletes every distinct id under one cleanup deadline. Runners
+// with SessionBatchCleaner walk each file store once for the whole set instead
+// of once per thread (codex can have dozens).
 func cleanSessions(ctx context.Context, app *AppContext, ids []string) {
 	seen := make(map[string]bool, len(ids))
+	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" || seen[id] {
 			continue
 		}
 		seen[id] = true
-		cleanSession(ctx, app, id)
+		unique = append(unique, id)
 	}
+	if len(unique) == 0 {
+		return
+	}
+	runner, err := runnerFor(app.Repo.CodingAgent)
+	if err != nil {
+		if app.Log != nil {
+			app.Log.Debug("session cleanup: %v; leaving %d session(s)", err, len(unique))
+		}
+		return
+	}
+	// One budget for the whole cleanup, not one per id: the file runners check
+	// it during their walk and opencode's child process cannot exceed it.
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanTimeout)
+	defer cancel()
+
+	cleaner, ok := runner.(SessionCleaner)
+	if !ok {
+		if app.Log != nil {
+			app.Log.Debug("session cleanup: %s has no session cleaner; leaving %d session(s)", app.Repo.CodingAgent, len(unique))
+		}
+		return
+	}
+	var errs []error
+	if batch, ok := runner.(SessionBatchCleaner); ok {
+		if err := batch.CleanSessions(cleanCtx, unique); err != nil {
+			errs = append(errs, err)
+		}
+	} else {
+		for _, id := range unique {
+			if err := cleaner.CleanSession(cleanCtx, id); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", id, err))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		if app.Log != nil {
+			app.Log.Warn("session cleanup for %s failed (%d session(s)): %v", app.Repo.CodingAgent, len(unique), errors.Join(errs...))
+		}
+		return
+	}
+	if app.Log != nil {
+		app.Log.Debug("session cleanup: removed %d %s session(s)", len(unique), app.Repo.CodingAgent)
+	}
+}
+
+// cleanIssueSessions snapshots the ids and clears them in one store update, so a
+// concurrent stage cannot add an id between the read and the clear and have it
+// erased without being deleted. The snapshot is then cleaned outside the lock.
+func cleanIssueSessions(ctx context.Context, app *AppContext, number int) {
+	var ids []string
+	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
+		ids = append(ids, state.SessionIDs...)
+		if state.SessionID != "" {
+			ids = append(ids, state.SessionID)
+		}
+		state.SessionID = ""
+		state.SessionIDs = nil
+	})
+	cleanSessions(ctx, app, ids)
 }
 
 // cleanReplacedSession removes a failed run's id only when it is not the id the
@@ -279,19 +344,20 @@ func cleanReplacedSession(ctx context.Context, app *AppContext, kept, sessionID 
 	cleanSession(ctx, app, sessionID)
 }
 
-// cleanIssueSessions reads the store instead of a stage snapshot: merge
-// conflict and CI repair rounds write newer ids while the stage still holds its
-// old IssueState copy.
-func cleanIssueSessions(ctx context.Context, app *AppContext, number int) {
+// finishIssueCleanup deletes a finished task's sessions and removes its
+// worktree. Callers must not run it while an agent still owns that worktree:
+// finishMergedPR hands it to the cleanup queue, and the terminal issue paths
+// only run after the router cancelled and waited for those jobs.
+func finishIssueCleanup(ctx context.Context, app *AppContext, number int) {
+	cleanIssueSessions(ctx, app, number)
 	st := app.Store.Issue(app.Repo.FullName, number)
-	ids := append([]string(nil), st.SessionIDs...)
-	if st.SessionID != "" {
-		ids = append(ids, st.SessionID)
+	if st.Worktree != "" {
+		removeWorktree(ctx, app.Local, st.Worktree, true)
+		deleteLocalBranch(ctx, app.Local, st.Branch)
 	}
-	cleanSessions(ctx, app, ids)
 	app.Store.UpdateIssue(app.Repo.FullName, number, func(state *IssueState) {
-		state.SessionID = ""
-		state.SessionIDs = nil
+		state.Worktree = ""
+		state.Branch = ""
 	})
 }
 
@@ -1675,20 +1741,17 @@ func finishMergedPR(ctx context.Context, app *AppContext, number int) {
 		if st.PRNumber != number || st.Phase == "done" || st.Phase == "cancelled" {
 			continue
 		}
-		cleanIssueSessions(ctx, app, issueNumber)
-		if st.Worktree != "" {
-			removeWorktree(ctx, app.Local, st.Worktree, true)
-			deleteLocalBranch(ctx, app.Local, st.Branch)
-		}
 		app.Store.UpdateIssue(app.Repo.FullName, issueNumber, func(state *IssueState) {
 			state.Phase = "done"
 			state.BlockedReason = ""
 			state.BlockedByCI = false
-			state.SessionID = ""
-			state.SessionIDs = nil
-			state.Worktree = ""
-			state.Branch = ""
 		})
+		if app.EnqueueCleanup != nil {
+			app.EnqueueCleanup(issueNumber)
+		} else {
+			// Tests and a router-less context: no agent can still be running.
+			finishIssueCleanup(ctx, app, issueNumber)
+		}
 		app.GH.SetAgentState(ctx, app.Repo.FullName, issueNumber, "")
 		app.Log.Info("merged PR %s#%d closes tracked issue #%d", app.Repo.FullName, number, issueNumber)
 	}

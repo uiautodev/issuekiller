@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -733,6 +734,67 @@ func TestCleanSessionIgnoresMissingStores(t *testing.T) {
 		if err := runner.(SessionCleaner).CleanSession(context.Background(), "missing-session"); err != nil {
 			t.Fatalf("%s cleanup of a missing store: %v", runner.ID(), err)
 		}
+	}
+}
+
+func TestPiSessionRootsHonorSettingsSessionDir(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
+	agentDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatalf("mkdir agent dir: %v", err)
+	}
+	custom := t.TempDir()
+	settings := `{"sessionDir":` + strconv.Quote(custom) + `}`
+	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(settings), 0o644); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	if roots := piSessionRoots(); !slices.Contains(roots, custom) {
+		t.Fatalf("PI settings sessionDir missing from roots: %v", roots)
+	}
+}
+
+func TestCleanSessionsRemovesMultipleIDs(t *testing.T) {
+	home := t.TempDir()
+	oldHome := sessionHomeDir
+	sessionHomeDir = func() string { return home }
+	t.Cleanup(func() { sessionHomeDir = oldHome })
+	for _, key := range []string{
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
+		"PI_CODING_AGENT_SESSION_DIR", "PI_CONFIG_DIR", "XDG_DATA_HOME",
+	} {
+		t.Setenv(key, "")
+	}
+	const (
+		first  = "11111111-1111-4111-8111-111111111111"
+		second = "22222222-2222-4222-8222-222222222222"
+		other  = "33333333-3333-4333-8333-333333333333"
+	)
+	write := func(id string) string {
+		path := filepath.Join(home, ".pi", "agent", "sessions", "--repo--", "2026-12-09T00-00-00-000Z_"+id+".jsonl")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("session\n"), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return path
+	}
+	firstPath, secondPath, otherPath := write(first), write(second), write(other)
+	if err := (&piRunner{}).CleanSessions(context.Background(), []string{first, second}); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	for _, path := range []string{firstPath, secondPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s still exists", path)
+		}
+	}
+	if _, err := os.Stat(otherPath); err != nil {
+		t.Errorf("unrelated session was removed: %v", err)
 	}
 }
 

@@ -160,42 +160,19 @@ type SessionCleaner interface {
 	CleanSession(ctx context.Context, sessionID string) error
 }
 
+// SessionBatchCleaner is the optional bulk form: one pass over a file store for
+// every id a task produced, under one cleanup deadline. Runners that can do it
+// implement both; cleanSessions falls back to CleanSession per id for fakes.
+type SessionBatchCleaner interface {
+	CleanSessions(ctx context.Context, sessionIDs []string) error
+}
+
 // cleanSession deletes one recorded session. It is best effort: the task has
 // already reached done/cancelled (or the one-off run has finished), so a CLI
 // refusing to remove its history must not move the task back to a running
 // phase. Failures are logged as a WARN and the caller keeps its state change.
 func cleanSession(ctx context.Context, app *AppContext, sessionID string) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return
-	}
-	runner, err := runnerFor(app.Repo.CodingAgent)
-	if err != nil {
-		if app.Log != nil {
-			app.Log.Debug("session cleanup: %v; leaving %s", err, sessionID)
-		}
-		return
-	}
-	cleaner, ok := runner.(SessionCleaner)
-	if !ok {
-		if app.Log != nil {
-			app.Log.Debug("session cleanup: %s has no session cleaner; leaving %s", app.Repo.CodingAgent, sessionID)
-		}
-		return
-	}
-	// The job context may already be cancelled (cancel/close), and deleting the
-	// session is still wanted; the timeout keeps it bounded.
-	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanTimeout)
-	defer cancel()
-	if err := cleaner.CleanSession(cleanCtx, sessionID); err != nil {
-		if app.Log != nil {
-			app.Log.Warn("session cleanup for %s failed (%s): %v", app.Repo.CodingAgent, sessionID, err)
-		}
-		return
-	}
-	if app.Log != nil {
-		app.Log.Debug("session cleanup: removed %s session %s", app.Repo.CodingAgent, sessionID)
-	}
+	cleanSessions(ctx, app, []string{sessionID})
 }
 
 // runnerFor is replaced in tests so a triage or stage can run without starting
@@ -1122,13 +1099,13 @@ func globDirs(pattern string) []string {
 }
 
 // removeSessionPaths walks one store root and removes files whose base name
-// matches, plus a sidecar directory named after the session (Claude Code keeps
-// tool results there). A missing root means the CLI never wrote a session and is
-// not an error. The walk stops when ctx expires, so a huge store cannot hold a
-// finished stage past its cleanup budget.
-func removeSessionPaths(ctx context.Context, root, sessionID string, fileMatch func(string) bool) (int, error) {
+// matches, plus a sidecar directory named after any of the sessions (Claude Code
+// keeps tool results there). A missing root means the CLI never wrote a session
+// and is not an error. The walk stops when ctx expires, so a huge store cannot
+// hold a finished stage past its cleanup budget.
+func removeSessionPaths(ctx context.Context, root string, ids map[string]bool, match func(string, map[string]bool) bool) (int, error) {
 	root = strings.TrimSpace(root)
-	if root == "" {
+	if root == "" || len(ids) == 0 {
 		return 0, nil
 	}
 	removed := 0
@@ -1143,7 +1120,7 @@ func removeSessionPaths(ctx context.Context, root, sessionID string, fileMatch f
 			return walkErr
 		}
 		if info.IsDir() {
-			if path != root && info.Name() == sessionID {
+			if path != root && ids[info.Name()] {
 				if err := os.RemoveAll(path); err != nil {
 					return err
 				}
@@ -1152,7 +1129,7 @@ func removeSessionPaths(ctx context.Context, root, sessionID string, fileMatch f
 			}
 			return nil
 		}
-		if !fileMatch(info.Name()) {
+		if !match(info.Name(), ids) {
 			return nil
 		}
 		if err := os.Remove(path); err != nil {
@@ -1167,36 +1144,99 @@ func removeSessionPaths(ctx context.Context, root, sessionID string, fileMatch f
 	return removed, nil
 }
 
-func removeSessionFromRoots(ctx context.Context, roots []string, sessionID string, fileMatch func(string) bool) error {
+func removeSessionFromRoots(ctx context.Context, roots, sessionIDs []string, match func(string, map[string]bool) bool) error {
+	ids := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
 	var errs []error
 	for _, root := range uniquePaths(roots) {
-		if _, err := removeSessionPaths(ctx, root, sessionID, fileMatch); err != nil {
+		if _, err := removeSessionPaths(ctx, root, ids, match); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", root, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (r *opencodeRunner) CleanSession(ctx context.Context, sessionID string) error {
+func jsonlSessionID(name string, ids map[string]bool) string {
+	if !strings.HasSuffix(name, ".jsonl") {
+		return ""
+	}
+	stem := strings.TrimSuffix(name, ".jsonl")
+	if ids[stem] {
+		return stem
+	}
+	return ""
+}
+
+func timestampedSessionID(name string, ids map[string]bool) string {
+	if id := jsonlSessionID(name, ids); id != "" {
+		return id
+	}
+	if !strings.HasSuffix(name, ".jsonl") {
+		return ""
+	}
+	stem := strings.TrimSuffix(name, ".jsonl")
+	for id := range ids {
+		if strings.HasSuffix(stem, "_"+id) {
+			return id
+		}
+	}
+	return ""
+}
+
+func codexSessionIDFromFile(name string, ids map[string]bool) string {
+	if id := jsonlSessionID(name, ids); id != "" {
+		return id
+	}
+	if !strings.HasSuffix(name, ".jsonl") {
+		return ""
+	}
+	stem := strings.TrimSuffix(name, ".jsonl")
+	for id := range ids {
+		if strings.HasSuffix(stem, "-"+id) {
+			return id
+		}
+	}
+	return ""
+}
+
+func (r *opencodeRunner) CleanSessions(ctx context.Context, sessionIDs []string) error {
 	info, _ := codingAgentInfoByID("opencode")
 	binary, err := runnerBinary(info)
 	if err != nil {
 		return err
 	}
-	result, err := runCmd(ctx, binary, opencodeSessionDeleteArgs(sessionID), CmdOptions{
-		Timeout:      sessionCleanTimeout,
-		AllowFailure: true,
-	})
-	if err != nil {
-		return err
+	var errs []error
+	for _, sessionID := range sessionIDs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		result, runErr := runCmd(ctx, binary, opencodeSessionDeleteArgs(sessionID), CmdOptions{
+			Timeout:      sessionCleanTimeout,
+			AllowFailure: true,
+		})
+		switch {
+		case runErr != nil:
+			errs = append(errs, runErr)
+		case result.TimedOut:
+			errs = append(errs, fmt.Errorf("opencode session delete timed out after %s", sessionCleanTimeout))
+		case result.Code != 0:
+			errs = append(errs, fmt.Errorf("opencode session delete exited %d: %s", result.Code, oneLine(result.Stderr, 300)))
+		}
 	}
-	if result.TimedOut {
-		return fmt.Errorf("opencode session delete timed out after %s", sessionCleanTimeout)
-	}
-	if result.Code != 0 {
-		return fmt.Errorf("opencode session delete exited %d: %s", result.Code, oneLine(result.Stderr, 300))
-	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (r *opencodeRunner) CleanSession(ctx context.Context, sessionID string) error {
+	return r.CleanSessions(ctx, []string{sessionID})
 }
 
 func claudeSessionRoots() []string {
@@ -1207,10 +1247,14 @@ func claudeSessionRoots() []string {
 	return []string{filepath.Join(base, "projects")}
 }
 
-func (r *claudeRunner) CleanSession(ctx context.Context, sessionID string) error {
-	return removeSessionFromRoots(ctx, claudeSessionRoots(), sessionID, func(name string) bool {
-		return name == sessionID+".jsonl"
+func (r *claudeRunner) CleanSessions(ctx context.Context, sessionIDs []string) error {
+	return removeSessionFromRoots(ctx, claudeSessionRoots(), sessionIDs, func(name string, ids map[string]bool) bool {
+		return jsonlSessionID(name, ids) != ""
 	})
+}
+
+func (r *claudeRunner) CleanSession(ctx context.Context, sessionID string) error {
+	return r.CleanSessions(ctx, []string{sessionID})
 }
 
 func codexHome() string {
@@ -1235,7 +1279,7 @@ var codexIndexMu sync.Mutex
 // rollout file would leave a row whose transcript no longer exists. Another
 // codex process may append while we rewrite; the file is re-read just before the
 // rename and the whole pass retries instead of dropping that new row.
-func removeCodexSessionIndex(ctx context.Context, home, sessionID string) error {
+func removeCodexSessionIndex(ctx context.Context, home string, ids map[string]bool) error {
 	path := filepath.Join(home, "session_index.jsonl")
 	const attempts = 3
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -1249,7 +1293,7 @@ func removeCodexSessionIndex(ctx context.Context, home, sessionID string) error 
 			}
 			return err
 		}
-		kept, changed := filterCodexIndex(data, sessionID)
+		kept, changed := filterCodexIndex(data, ids)
 		if !changed {
 			return nil
 		}
@@ -1305,9 +1349,9 @@ func removeCodexSessionIndex(ctx context.Context, home, sessionID string) error 
 	return fmt.Errorf("session index changed while cleaning; left it for the next run")
 }
 
-// filterCodexIndex removes the row for sessionID and keeps every other line,
+// filterCodexIndex removes the rows for ids and keeps every other line,
 // including its trailing newline layout.
-func filterCodexIndex(data []byte, sessionID string) ([]byte, bool) {
+func filterCodexIndex(data []byte, ids map[string]bool) ([]byte, bool) {
 	lines := strings.Split(string(data), "\n")
 	kept := make([]string, 0, len(lines))
 	changed := false
@@ -1317,7 +1361,7 @@ func filterCodexIndex(data []byte, sessionID string) ([]byte, bool) {
 			var entry struct {
 				ID string `json:"id"`
 			}
-			if json.Unmarshal([]byte(trimmed), &entry) == nil && entry.ID == sessionID {
+			if json.Unmarshal([]byte(trimmed), &entry) == nil && ids[entry.ID] {
 				changed = true
 				continue
 			}
@@ -1327,33 +1371,77 @@ func filterCodexIndex(data []byte, sessionID string) ([]byte, bool) {
 	return []byte(strings.Join(kept, "\n")), changed
 }
 
-func (r *codexRunner) CleanSession(ctx context.Context, sessionID string) error {
-	removeErr := removeSessionFromRoots(ctx, codexSessionRoots(), sessionID, func(name string) bool {
-		return name == sessionID+".jsonl" || strings.HasSuffix(name, "-"+sessionID+".jsonl")
+func (r *codexRunner) CleanSessions(ctx context.Context, sessionIDs []string) error {
+	removeErr := removeSessionFromRoots(ctx, codexSessionRoots(), sessionIDs, func(name string, ids map[string]bool) bool {
+		return codexSessionIDFromFile(name, ids) != ""
 	})
+	ids := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[id] = true
+		}
+	}
 	codexIndexMu.Lock()
-	indexErr := removeCodexSessionIndex(ctx, codexHome(), sessionID)
+	indexErr := removeCodexSessionIndex(ctx, codexHome(), ids)
 	codexIndexMu.Unlock()
 	return errors.Join(removeErr, indexErr)
 }
 
+func (r *codexRunner) CleanSession(ctx context.Context, sessionID string) error {
+	return r.CleanSessions(ctx, []string{sessionID})
+}
+
+func piSettingsSessionDir(agentDir string) string {
+	data, err := os.ReadFile(filepath.Join(agentDir, "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var settings struct {
+		SessionDir string `json:"sessionDir"`
+	}
+	if json.Unmarshal(data, &settings) != nil {
+		return ""
+	}
+	dir := strings.TrimSpace(settings.SessionDir)
+	if dir == "" {
+		return ""
+	}
+	dir = expandHome(dir)
+	if !filepath.IsAbs(dir) {
+		// pi resolves a relative sessionDir against the run cwd (the issue
+		// worktree), which a cleanup by id does not carry; skip instead of
+		// guessing another directory.
+		return ""
+	}
+	return dir
+}
+
 func piSessionRoots() []string {
+	agentDir := filepath.Join(sessionHomeDir(), ".pi", "agent")
+	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
+		agentDir = expandHome(dir)
+	}
 	roots := []string{
 		filepath.Join(sessionHomeDir(), ".pi", "agent", "sessions"),
+		filepath.Join(agentDir, "sessions"),
 	}
 	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_SESSION_DIR")); dir != "" {
 		roots = append(roots, expandHome(dir))
 	}
-	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
-		roots = append(roots, filepath.Join(expandHome(dir), "sessions"))
+	if dir := piSettingsSessionDir(agentDir); dir != "" {
+		roots = append(roots, dir)
 	}
 	return roots
 }
 
-func (r *piRunner) CleanSession(ctx context.Context, sessionID string) error {
-	return removeSessionFromRoots(ctx, piSessionRoots(), sessionID, func(name string) bool {
-		return name == sessionID+".jsonl" || strings.HasSuffix(name, "_"+sessionID+".jsonl")
+func (r *piRunner) CleanSessions(ctx context.Context, sessionIDs []string) error {
+	return removeSessionFromRoots(ctx, piSessionRoots(), sessionIDs, func(name string, ids map[string]bool) bool {
+		return timestampedSessionID(name, ids) != ""
 	})
+}
+
+func (r *piRunner) CleanSession(ctx context.Context, sessionID string) error {
+	return r.CleanSessions(ctx, []string{sessionID})
 }
 
 func ompConfigRoot() string {
@@ -1386,8 +1474,12 @@ func ompSessionRoots() []string {
 	return roots
 }
 
-func (r *ompRunner) CleanSession(ctx context.Context, sessionID string) error {
-	return removeSessionFromRoots(ctx, ompSessionRoots(), sessionID, func(name string) bool {
-		return name == sessionID+".jsonl" || strings.HasSuffix(name, "_"+sessionID+".jsonl")
+func (r *ompRunner) CleanSessions(ctx context.Context, sessionIDs []string) error {
+	return removeSessionFromRoots(ctx, ompSessionRoots(), sessionIDs, func(name string, ids map[string]bool) bool {
+		return timestampedSessionID(name, ids) != ""
 	})
+}
+
+func (r *ompRunner) CleanSession(ctx context.Context, sessionID string) error {
+	return r.CleanSessions(ctx, []string{sessionID})
 }

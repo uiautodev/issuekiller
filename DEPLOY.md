@@ -451,9 +451,12 @@ Sessions are also removed when they are no longer needed: a task's sessions are
 deleted when it reaches `done`/`cancelled`, before the worktree is removed, and
 the one-off triage, self-review, PR review and modify-PR sessions are deleted as
 soon as they finish. `state.json` keeps the current `sessionId` plus every older
-id in `sessionIds` (codex opens a new thread each stage/fix round) and clears
-both after cleanup. Cleanup is best effort and only ever uses ids the daemon
-recorded for the task.
+id in `sessionIds` (codex opens a new thread each stage/fix round); the ids are
+snapshotted and cleared in one update, then deleted under one 20 s budget, one
+walk per session store. Cleanup is best effort and only ever uses ids the daemon
+recorded for the task. A reviewed PR merged outside the issue flow queues the
+same cleanup after the issue's work and CI jobs, so an active repair is never
+deleted under.
 
 | `codingAgent` | how its session is deleted |
 | --- | --- |
@@ -465,11 +468,14 @@ recorded for the task.
 
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` are honoured
-when set; `PI_CONFIG_DIR` may be absolute, `~/...` or relative to home. For
+when set; `PI_CONFIG_DIR` is omp's config-root override and may be absolute,
+`~/...` or relative to home. Pi's `settings.json` `sessionDir` is honoured when
+absolute (or `~/...`); a relative value depends on the run directory, so use
+`PI_CODING_AGENT_SESSION_DIR` for that case. For
 codex the matching `session_index.jsonl` row is removed as well; the file is
 re-read before the rewrite and retried if another codex appended, though a
 last-moment append can still be lost. Its SQLite thread list is left to codex's
-own reconciliation once the rollout is gone. File cleanup checks its 20 s
+own reconciliation once the rollout is gone. File cleanup checks the single 20 s
 deadline during the walk, not only for opencode's subprocess. A cleanup failure
 is logged as a warning and does not change the task phase. Once a task's session
 is gone, `@agent continue` starts a fresh session instead of resuming the old
