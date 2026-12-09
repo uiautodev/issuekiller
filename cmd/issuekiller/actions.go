@@ -1615,8 +1615,11 @@ func selfReviewNeedsFix(review reviewResult) bool {
 
 // selfReviewMaxRounds caps the automatic repair rounds before a PR opens. It is
 // deliberately not tied to maxFixRounds: those rounds repair failing checks,
-// while these repair review findings, which often take more than one pass.
-const selfReviewMaxRounds = 3
+// while these repair review findings. One round keeps a normal issue to a
+// self-review, one repair and a confirming re-review; a branch that still has
+// findings after that goes to the approver with them listed instead of spending
+// more agent sessions.
+const selfReviewMaxRounds = 1
 
 // runSelfReview runs the pre-PR self-check with up to selfReviewMaxRounds
 // repair rounds: each round applies the findings, reruns the checks and reviews
