@@ -341,6 +341,29 @@ func TestTriageCleansItsOneOffSession(t *testing.T) {
 	}
 }
 
+func TestShouldBuildDirectlyKeepsACancelledIssueOutOfBuild(t *testing.T) {
+	oldDir := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = oldDir })
+
+	local := triageTestRepo(t)
+	app, _ := triageTestApp(t, local, nil)
+	runner := &fakeRunner{text: "build"}
+	oldRunner := runnerFor
+	runnerFor = func(string) (CodingRunner, error) { return runner, nil }
+	t.Cleanup(func() { runnerFor = oldRunner })
+
+	app.Store.UpdateIssue("o/r", 1, func(state *IssueState) {
+		state.Phase = "cancelled"
+	})
+	if shouldBuildDirectly(context.Background(), app, Trigger{Key: "triage"}, Issue{Number: 1, Title: "t", Body: "b"}) {
+		t.Fatal("a cancelled issue must not build directly")
+	}
+	if runner.calls != 0 {
+		t.Fatalf("triage calls = %d, want 0", runner.calls)
+	}
+}
+
 func TestShouldBuildDirectlyHonoursAnExplicitPlanRequest(t *testing.T) {
 	oldDir := stateDirOverride
 	stateDirOverride = t.TempDir()

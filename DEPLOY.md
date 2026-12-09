@@ -277,10 +277,12 @@ back to English while the agent still writes in the chosen language.
 
 Triage is read-only and uses `planTimeoutMin`. In `auto` the `enhancement`
 label forces the plan without spending a triage run, and a “先 plan” / “plan
-first” comment does the same. A failed or unreadable triage builds directly
-instead of waiting for an approval nobody asked for, so an issue never gets
-stuck. Unknown values are rejected when the config loads. `bug`-labelled issues
-always skip the plan and win over `enhancement`.
+first” comment does the same. The label is read when the first stage starts;
+adding it to a task that is already implementing does not move it back to
+planning. A failed or unreadable triage builds directly instead of waiting for
+an approval nobody asked for, so an issue never gets stuck. Unknown values are
+rejected when the config loads. `bug`-labelled issues always skip the plan and
+win over `enhancement`.
 
 Per-repo overrides: the `repos` object form can set `codingAgent`, `model`,
 `approvers`, `worktreeRoot`, `language`, `mode`, `autoReview`, or a `release`

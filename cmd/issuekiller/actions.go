@@ -559,7 +559,7 @@ func parseTriageVerdict(text string) (string, bool) {
 func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) bool {
 	number := issue.Number
 	if issueCancelled(app, number) {
-		return true
+		return false
 	}
 	comments, err := app.GH.ListComments(ctx, app.Repo.FullName, number)
 	if err != nil {

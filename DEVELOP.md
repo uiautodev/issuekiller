@@ -61,9 +61,11 @@ End-to-end smoke test against a scratch repository:
 scripts/smoke-test.sh owner/repo
 ```
 
-It drives a real issue through plan → approve → implement → merge using the human
-`gh` account while the daemon uses the bot token from the dashboard login (or
-`GH_AGENT_TOKEN` / the legacy `gh-agent` hosts file).
+It drives a real issue labelled `enhancement` through plan → approve →
+implement → merge using the human `gh` account while the daemon uses the bot
+token from the dashboard login (or `GH_AGENT_TOKEN` / the legacy `gh-agent`
+hosts file). The label makes auto mode post the plan this script waits for; a
+`mode: plan` repository would do the same.
 
 ## 2. Runtime layout
 
@@ -279,8 +281,11 @@ Other rules:
   request is too vague to start, and the `enhancement` label forces the plan
   without a triage run. An explicit "plan first" comment also forces the plan,
   and a failed or unreadable triage builds directly. A bug label wins over all of
-  that and is reproduced first. A build start sets `implementing` before the job
-  is queued, so the poller cannot start a second first stage.
+  that and is reproduced first. The `enhancement` label is read only when the
+  first stage starts: adding it to a running task does not move it back to
+  planning (the `bug` poll path is the only label change that restarts a stage).
+  A build start sets `implementing` before the job is queued, so the poller
+  cannot start a second first stage.
 - `review` is the only command that targets a PR directly. It works for any PR
   in a watched repo, not only the daemon's own, and runs on the plan queue with
   its own job key (`<repo>#<pr>#review`).
@@ -1221,7 +1226,7 @@ keeps tests quiet. Notable coverage:
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
 | `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped at `selfReviewMaxRounds` (3), one progress comment per repair round, remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, each one-off review session cleaned while the implement session survives, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 3 rounds, missing file, `autoReview` off) |
-| `triage_test.go` | mode normalization, plan/build routing, the immediate-build default, `enhancement` forcing a plan (also over a triage build), `bug` winning over `enhancement`, a comment-read failure keeping the plan, the skip-plan log reason, triage answer parsing, explicit plan requests, direct-build start, and the one-off triage session being cleaned |
+| `triage_test.go` | mode normalization, plan/build routing, the immediate-build default, `enhancement` forcing a plan (also over a triage build), `bug` winning over `enhancement`, a comment-read failure keeping the plan, a cancelled issue never building directly, the skip-plan log reason, triage answer parsing, explicit plan requests, direct-build start, and the one-off triage session being cleaned |
 | `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory, Codex's `session_index.jsonl` row) with unrelated ids kept, a batch clean deleting several ids in one pass, missing session stores treated as success, omp `PI_CONFIG_DIR` absolute/`~`/relative roots, Pi's absolute `settings.json` `sessionDir`, a cancelled cleanup context stopping the walk, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
 | `session_cleanup_test.go` | done/cancel/closed-PR/reviewed-PR cleanup deletes every id in `SessionIDs`, the reviewed-PR path queues cleanup instead of deleting under a running job and falls back to direct cleanup without a router, the cleanup queue waits for an active CI job, rereads the store instead of a stale `doMerge` snapshot, clears both session fields, removes the finished worktree, and a failing delete still leaves the phase at `done`/`cancelled` |
 | `shots_test.go` | separate before/after uploads, locale-suffixed captions, single-image and broken-pair handling, screenshot markdown with a `---` rule |

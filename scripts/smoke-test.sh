@@ -52,9 +52,15 @@ wait_for() {
 }
 
 echo "==> creating smoke issue in $REPO (mentioning @$AGENT_LOGIN)"
+# The request is tiny and unambiguous, so auto mode would implement it without a
+# plan. Label it enhancement to exercise the plan → approve flow this script
+# waits for. The label is created best-effort for a scratch repository.
+gh label create enhancement --repo "$REPO" --color 8250df \
+  --description "Plan comment before implementation" >/dev/null 2>&1 || true
 ISSUE_URL="$(
   gh issue create --repo "$REPO" \
     --title "$TITLE" \
+    --label enhancement \
     --body "Smoke test for issuekiller. @$AGENT_LOGIN please add a file named SMOKE.md containing the single line \`smoke\` at the repo root, and remove nothing else." \
     --assignee "@me"
 )"
