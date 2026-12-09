@@ -32,7 +32,8 @@ func supportedCodingAgentList() string {
 
 // Issue modes decide how a non-bug issue starts. `plan` always posts a plan
 // comment and waits for approval, `build` implements immediately, and `auto`
-// lets the coding agent triage each issue.
+// implements by default: it triages each issue, plans only when the request is
+// too vague, and always plans an issue labelled `enhancement`.
 const (
 	modePlan  = "plan"
 	modeBuild = "build"
@@ -189,7 +190,8 @@ type rawConfig struct {
 	// Empty or "auto" follows the language of the issue or pull request.
 	Language string `json:"language"`
 	// Mode decides whether a non-bug issue starts with a plan comment. Empty
-	// means auto: the coding agent triages each issue.
+	// means auto: build by default, plan only for a vague issue or one labelled
+	// `enhancement`.
 	Mode string `json:"mode"`
 }
 

@@ -180,6 +180,10 @@ func isAgentComment(body string) bool {
 
 const bugLabel = "bug"
 
+// enhancementLabel forces the auto mode to plan first. A bug still wins over
+// it: a bug is reproduced before anything is planned.
+const enhancementLabel = "enhancement"
+
 func hasLabel(issue Issue, name string) bool {
 	for _, label := range issue.Labels {
 		if strings.EqualFold(label.Name, name) {
@@ -1165,14 +1169,18 @@ func (r *Router) startBugFix(app *AppContext, fullName string, number int, trigg
 	})
 }
 
-// routeFirstStage maps a repository's mode and the triage answer to the first
-// stage of a non-bug issue. An absent or unknown mode behaves like auto, so a
-// hand-written config keeps the triage instead of failing to start.
-func routeFirstStage(mode string, buildDirect bool) jobStage {
+// routeFirstStage maps a repository's mode, a forced plan and the triage answer
+// to the first stage of a non-bug issue. An absent or unknown mode behaves like
+// auto. forcePlan comes from the enhancement label and only applies to auto:
+// plan always plans and build always builds, whatever labels the issue has.
+func routeFirstStage(mode string, forcePlan, buildDirect bool) jobStage {
 	switch effectiveIssueMode(mode) {
 	case modeBuild:
 		return stageWork
 	case modePlan:
+		return stagePlan
+	}
+	if forcePlan {
 		return stagePlan
 	}
 	if buildDirect {
@@ -1181,29 +1189,70 @@ func routeFirstStage(mode string, buildDirect bool) jobStage {
 	return stagePlan
 }
 
-// startPlanOrBuild chooses the first stage for a non-bug issue. In auto mode
-// the coding agent triages; a failed or unreadable triage falls back to the
-// plan, which keeps the approval gate as the safe default.
-func (r *Router) startPlanOrBuild(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) {
+// firstStage decides how a non-bug issue starts, plus the reason when it skips
+// the plan. Only auto mode triages; the enhancement label forces the plan there
+// without spending a triage run, so an owner who wants to review the approach
+// gets one even for a clear request.
+func (r *Router) firstStage(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) (jobStage, string) {
+	mode := effectiveIssueMode(app.Repo.Mode)
+	forcePlan := mode == modeAuto && hasLabel(issue, enhancementLabel)
 	buildDirect := false
-	if effectiveIssueMode(app.Repo.Mode) == modeAuto {
-		buildDirect = shouldBuildDirectly(ctx, app, trigger, issue)
+	reason := ""
+	if mode == modeAuto && !forcePlan {
+		buildDirect, reason = shouldBuildDirectly(ctx, app, trigger, issue)
 	}
-	if routeFirstStage(app.Repo.Mode, buildDirect) == stageWork {
-		r.startBuild(ctx, app, app.Repo.FullName, issue.Number, trigger)
+	if forcePlan {
+		app.Log.Info("issue %s#%d is labelled %s; planning first", app.Repo.FullName, issue.Number, enhancementLabel)
+	}
+	stage := routeFirstStage(app.Repo.Mode, forcePlan, buildDirect)
+	if stage != stageWork {
+		return stage, ""
+	}
+	return stage, buildReason(mode, reason)
+}
+
+// startPlanOrBuild chooses the first stage for a non-bug issue.
+func (r *Router) startPlanOrBuild(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) {
+	stage, reason := r.firstStage(ctx, app, trigger, issue)
+	if stage == stageWork {
+		r.startBuild(ctx, app, app.Repo.FullName, issue.Number, trigger, reason)
 		return
 	}
 	doPlan(ctx, app, trigger, issue)
 }
 
+// startIssueFirstStage picks the first stage of a fresh issue. A bug label wins
+// over the mode and over enhancement: the bug is reproduced before any plan.
+func (r *Router) startIssueFirstStage(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) {
+	if hasLabel(issue, bugLabel) {
+		r.startBugFix(app, app.Repo.FullName, issue.Number, trigger)
+		return
+	}
+	r.startPlanOrBuild(ctx, app, trigger, issue)
+}
+
+// buildReason names the actual trigger for skipping the plan. Build mode does
+// it regardless of labels; auto records whether triage chose build or failed
+// before it could answer, instead of claiming a verdict it never got.
+func buildReason(mode, triageReason string) string {
+	mode = effectiveIssueMode(mode)
+	if mode == modeBuild {
+		return "mode=build"
+	}
+	if triageReason == "" {
+		return fmt.Sprintf("mode=%s, no plan", mode)
+	}
+	return fmt.Sprintf("mode=%s, %s", mode, triageReason)
+}
+
 // startBuild queues an issue straight to the work pool, skipping the plan and
 // its approval comment. The phase moves before the job waits for a worker so a
 // poller cannot start a second first stage in the meantime.
-func (r *Router) startBuild(ctx context.Context, app *AppContext, fullName string, number int, trigger Trigger) {
+func (r *Router) startBuild(ctx context.Context, app *AppContext, fullName string, number int, trigger Trigger, reason string) {
 	if issueCancelled(app, number) {
 		return
 	}
-	app.Log.Info("issue %s#%d builds without a plan (mode=%s)", fullName, number, effectiveIssueMode(app.Repo.Mode))
+	app.Log.Info("issue %s#%d builds without a plan (%s)", fullName, number, buildReason(app.Repo.Mode, reason))
 	app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
 		state.Phase = "implementing"
 	})
@@ -1708,11 +1757,7 @@ func (r *Router) HandleTrigger(ctx context.Context, fullName string, trigger Tri
 					return
 				}
 				if isRelevantIssue(issue, r.agentLogin) || mentioned {
-					if hasLabel(issue, bugLabel) {
-						r.startBugFix(app, fullName, trigger.IssueNumber, trigger)
-						return
-					}
-					r.startPlanOrBuild(jobCtx, app, trigger, issue)
+					r.startIssueFirstStage(jobCtx, app, trigger, issue)
 				}
 			})
 			return
@@ -1831,11 +1876,7 @@ func (r *Router) HandleTrigger(ctx context.Context, fullName string, trigger Tri
 					state.LastCommentID = last
 				})
 			}
-			if hasLabel(issue, bugLabel) {
-				r.startBugFix(app, fullName, trigger.IssueNumber, trigger)
-				return
-			}
-			r.startPlanOrBuild(jobCtx, app, trigger, issue)
+			r.startIssueFirstStage(jobCtx, app, trigger, issue)
 		})
 	}
 }
