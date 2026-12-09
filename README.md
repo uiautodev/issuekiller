@@ -47,9 +47,9 @@ forgets the closed PR.
 
 With the default `mode: auto`, a non-`bug` issue is implemented straight away:
 the agent triages it and only a request that is too vague to start, or one that
-explicitly asks for a plan, gets a plan comment first. An issue labelled
-`enhancement` always plans; `mode: plan` always posts the plan and `mode: build`
-never does. See the
+explicitly asks for a plan, gets a plan comment first. In `auto`, an issue
+labelled `enhancement` always plans; `mode: plan` always posts the plan and
+`mode: build` never does. See the
 [configuration reference](DEPLOY.md#41-configuration-reference).
 
 ## What it solves
@@ -67,10 +67,10 @@ never does. See the
 
 - **Plan only when it helps.** With the default `mode: auto` an issue goes
   straight to implementation; the agent triages it and keeps the plan only when
-  the request is too vague to start or someone explicitly asks to plan first. An
-  `enhancement` label always gets a plan comment you approve, `mode: plan` always
-  plans and `mode: build` always implements. Issues labelled `bug` always skip
-  the plan: reproduce, fix, add a regression test.
+  the request is too vague to start or someone explicitly asks to plan first. In
+  `auto`, an `enhancement` label always gets a plan comment you approve; `mode:
+  plan` always plans and `mode: build` always implements. Issues labelled `bug`
+  always skip the plan: reproduce, fix, add a regression test.
 - **One worktree per issue.** Its own branch and bot-authored commits, so your
   working clone is never touched; a restart resumes it.
 - **Cleans up after itself.** Finishing or cancelling a task removes its

@@ -551,24 +551,24 @@ func parseTriageVerdict(text string) (string, bool) {
 }
 
 // shouldBuildDirectly runs the read-only auto-mode triage: true means the issue
-// is clear enough to implement without a plan comment. Only a triage that
-// explicitly answers `plan` (or a human comment asking to plan first) keeps the
-// approval gate. A failed or unreadable triage builds directly, but a failure to
-// read the comments keeps the plan: without them an explicit "plan first"
-// request could be missed.
-func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) bool {
+// is clear enough to implement without a plan comment, with a short reason for
+// the log. Only a triage that explicitly answers `plan` (or a human comment
+// asking to plan first) keeps the approval gate. A failed or unreadable triage
+// builds directly, but a failure to read the comments keeps the plan: without
+// them an explicit "plan first" request could be missed.
+func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, issue Issue) (bool, string) {
 	number := issue.Number
 	if issueCancelled(app, number) {
-		return false
+		return false, ""
 	}
 	comments, err := app.GH.ListComments(ctx, app.Repo.FullName, number)
 	if err != nil {
 		app.Log.Warn("triage %s#%d: list comments: %v; planning to keep an explicit request", app.Repo.FullName, number, err)
-		return false
+		return false, ""
 	}
 	if explicitPlanRequest(comments) {
 		app.Log.Info("triage %s#%d: a comment asks for a plan first", app.Repo.FullName, number)
-		return false
+		return false, ""
 	}
 	prompt, err := renderPrompt("triage", map[string]string{
 		"REPO":     app.Repo.FullName,
@@ -579,16 +579,16 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	})
 	if err != nil {
 		app.Log.Warn("triage %s#%d: render prompt: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		return true, "triage could not run"
 	}
 	if err := fetchBase(ctx, app.Local); err != nil {
 		app.Log.Warn("triage %s#%d: fetch base: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		return true, "triage could not run"
 	}
 	dir, err := createDetachedWorktree(ctx, app.Local, fmt.Sprintf("%s-%d-%s", app.Repo.Name, number, shortID(trigger.Key)))
 	if err != nil {
 		app.Log.Warn("triage %s#%d: create worktree: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		return true, "triage could not run"
 	}
 	defer removeWorktree(ctx, app.Local, dir, true)
 
@@ -596,7 +596,7 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	runner, err := runnerFor(app.Repo.CodingAgent)
 	if err != nil {
 		app.Log.Warn("triage %s#%d: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		return true, "triage could not run"
 	}
 	result, err := runner.Run(ctx, RunnerOptions{
 		Cwd:     dir,
@@ -612,15 +612,18 @@ func shouldBuildDirectly(ctx context.Context, app *AppContext, trigger Trigger, 
 	cleanSession(ctx, app, result.SessionID)
 	if err != nil {
 		app.Log.Warn("triage %s#%d failed: %v; building directly", app.Repo.FullName, number, err)
-		return true
+		return true, "triage failed"
 	}
 	verdict, ok := parseTriageVerdict(result.Text)
 	if !ok {
 		app.Log.Warn("triage %s#%d: unreadable answer %q; building directly", app.Repo.FullName, number, sanitize(tailString(result.Text, 2)))
-		return true
+		return true, "triage answer unreadable"
 	}
 	app.Log.Info("triage %s#%d: %s", app.Repo.FullName, number, verdict)
-	return verdict == triageBuild
+	if verdict == triageBuild {
+		return true, "triage chose build"
+	}
+	return false, ""
 }
 
 func runChecksWithFixes(ctx context.Context, app *AppContext, runner CodingRunner, sessionID, worktree, runDir string, onSession func(string)) ([]CheckResult, bool) {

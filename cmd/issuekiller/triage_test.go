@@ -163,7 +163,7 @@ func TestStartBuildSkipsThePlan(t *testing.T) {
 	}
 	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1}, map[string]*AppContext{"o/r": app}, "bot", store, NewSilentLogger())
 
-	router.startBuild(context.Background(), app, "o/r", 1, Trigger{Type: "issue", IssueNumber: 1, Key: "test"})
+	router.startBuild(context.Background(), app, "o/r", 1, Trigger{Type: "issue", IssueNumber: 1, Key: "test"}, "mode=build")
 	if phase := store.Issue("o/r", 1).Phase; phase != "implementing" {
 		t.Fatalf("phase = %q, want implementing", phase)
 	}
@@ -298,25 +298,25 @@ func TestShouldBuildDirectlyFollowsTheTriageAnswer(t *testing.T) {
 
 	issue := Issue{Number: 1, Title: "add a flag", Body: "add --json to the list command"}
 	trigger := Trigger{Type: "issue", IssueNumber: 1, Key: "triage"}
-	if !shouldBuildDirectly(context.Background(), app, trigger, issue) {
-		t.Fatal("triage build should skip the plan")
+	if build, reason := shouldBuildDirectly(context.Background(), app, trigger, issue); !build || reason != "triage chose build" {
+		t.Fatalf("triage build = %v, %q; want true, \"triage chose build\"", build, reason)
 	}
 	if runner.calls != 1 {
 		t.Fatalf("runner calls = %d, want 1", runner.calls)
 	}
 
 	runner.text = "plan"
-	if shouldBuildDirectly(context.Background(), app, trigger, issue) {
-		t.Fatal("triage plan must keep the plan stage")
+	if build, reason := shouldBuildDirectly(context.Background(), app, trigger, issue); build || reason != "" {
+		t.Fatalf("triage plan = %v, %q; want false, no reason", build, reason)
 	}
 	runner.text = "I think both are fine"
-	if !shouldBuildDirectly(context.Background(), app, trigger, issue) {
-		t.Fatal("an unreadable triage answer must build directly")
+	if build, reason := shouldBuildDirectly(context.Background(), app, trigger, issue); !build || reason != "triage answer unreadable" {
+		t.Fatalf("unreadable triage = %v, %q; want true, \"triage answer unreadable\"", build, reason)
 	}
 	runner.text = ""
 	runner.err = context.DeadlineExceeded
-	if !shouldBuildDirectly(context.Background(), app, trigger, issue) {
-		t.Fatal("a failed triage must build directly")
+	if build, reason := shouldBuildDirectly(context.Background(), app, trigger, issue); !build || reason != "triage failed" {
+		t.Fatalf("failed triage = %v, %q; want true, \"triage failed\"", build, reason)
 	}
 }
 
@@ -333,7 +333,7 @@ func TestTriageCleansItsOneOffSession(t *testing.T) {
 	t.Cleanup(func() { runnerFor = oldRunner })
 
 	issue := Issue{Number: 1, Title: "add a flag", Body: "add --json to the list command"}
-	if !shouldBuildDirectly(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "triage"}, issue) {
+	if build, _ := shouldBuildDirectly(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "triage"}, issue); !build {
 		t.Fatal("triage build should skip the plan")
 	}
 	if len(runner.cleaned) != 1 || runner.cleaned[0] != "triage-session" {
@@ -356,7 +356,7 @@ func TestShouldBuildDirectlyKeepsACancelledIssueOutOfBuild(t *testing.T) {
 	app.Store.UpdateIssue("o/r", 1, func(state *IssueState) {
 		state.Phase = "cancelled"
 	})
-	if shouldBuildDirectly(context.Background(), app, Trigger{Key: "triage"}, Issue{Number: 1, Title: "t", Body: "b"}) {
+	if build, _ := shouldBuildDirectly(context.Background(), app, Trigger{Key: "triage"}, Issue{Number: 1, Title: "t", Body: "b"}); build {
 		t.Fatal("a cancelled issue must not build directly")
 	}
 	if runner.calls != 0 {
@@ -376,7 +376,7 @@ func TestShouldBuildDirectlyHonoursAnExplicitPlanRequest(t *testing.T) {
 	runnerFor = func(string) (CodingRunner, error) { return runner, nil }
 	t.Cleanup(func() { runnerFor = oldRunner })
 
-	if shouldBuildDirectly(context.Background(), app, Trigger{Key: "triage"}, Issue{Number: 1, Title: "t", Body: "b"}) {
+	if build, _ := shouldBuildDirectly(context.Background(), app, Trigger{Key: "triage"}, Issue{Number: 1, Title: "t", Body: "b"}); build {
 		t.Fatal("an explicit plan request must not be overridden by triage")
 	}
 	if runner.calls != 0 {
@@ -401,17 +401,18 @@ func TestFirstStageRouting(t *testing.T) {
 		triageText string
 		triageErr  error
 		want       jobStage
+		wantReason string
 		wantTriage int
 	}{
-		{"auto builds a clear issue", modeAuto, nil, nil, "build", nil, stageWork, 1},
-		{"auto plans a vague issue", modeAuto, nil, nil, "plan", nil, stagePlan, 1},
-		{"auto builds on an unreadable answer", modeAuto, nil, nil, "not sure", nil, stageWork, 1},
-		{"auto builds when triage fails", modeAuto, nil, nil, "", context.DeadlineExceeded, stageWork, 1},
-		{"enhancement forces the plan", modeAuto, []Label{{Name: "enhancement"}}, nil, "build", nil, stagePlan, 0},
-		{"enhancement is case-insensitive", modeAuto, []Label{{Name: "Enhancement"}}, nil, "plan", nil, stagePlan, 0},
-		{"build mode ignores enhancement", modeBuild, []Label{{Name: "enhancement"}}, nil, "plan", nil, stageWork, 0},
-		{"plan mode always plans", modePlan, nil, nil, "build", nil, stagePlan, 0},
-		{"explicit plan request still plans", modeAuto, nil, []Comment{{Body: "先出个计划再改"}}, "build", nil, stagePlan, 0},
+		{"auto builds a clear issue", modeAuto, nil, nil, "build", nil, stageWork, "mode=auto, triage chose build", 1},
+		{"auto plans a vague issue", modeAuto, nil, nil, "plan", nil, stagePlan, "", 1},
+		{"auto builds on an unreadable answer", modeAuto, nil, nil, "not sure", nil, stageWork, "mode=auto, triage answer unreadable", 1},
+		{"auto builds when triage fails", modeAuto, nil, nil, "", context.DeadlineExceeded, stageWork, "mode=auto, triage failed", 1},
+		{"enhancement forces the plan", modeAuto, []Label{{Name: "enhancement"}}, nil, "build", nil, stagePlan, "", 0},
+		{"enhancement is case-insensitive", modeAuto, []Label{{Name: "Enhancement"}}, nil, "plan", nil, stagePlan, "", 0},
+		{"build mode ignores enhancement", modeBuild, []Label{{Name: "enhancement"}}, nil, "plan", nil, stageWork, "mode=build", 0},
+		{"plan mode always plans", modePlan, nil, nil, "build", nil, stagePlan, "", 0},
+		{"explicit plan request still plans", modeAuto, nil, []Comment{{Body: "先出个计划再改"}}, "build", nil, stagePlan, "", 0},
 	}
 	for index, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -424,8 +425,12 @@ func TestFirstStageRouting(t *testing.T) {
 
 			issue := Issue{Number: 1, Title: "t", Body: "b", Labels: c.labels}
 			trigger := Trigger{Type: "issue", IssueNumber: 1, Key: fmt.Sprintf("first-%d", index)}
-			if got := (&Router{}).firstStage(context.Background(), app, trigger, issue); got != c.want {
+			got, reason := (&Router{}).firstStage(context.Background(), app, trigger, issue)
+			if got != c.want {
 				t.Fatalf("firstStage(mode=%s, labels=%v) = %v, want %v", c.mode, c.labels, got, c.want)
+			}
+			if reason != c.wantReason {
+				t.Fatalf("firstStage reason = %q, want %q", reason, c.wantReason)
 			}
 			if runner.calls != c.wantTriage {
 				t.Fatalf("triage calls = %d, want %d", runner.calls, c.wantTriage)
@@ -459,9 +464,12 @@ func TestTriageCommentReadFailureKeepsThePlan(t *testing.T) {
 	t.Cleanup(func() { runnerFor = oldRunner })
 
 	issue := Issue{Number: 1, Title: "t", Body: "b"}
-	got := (&Router{}).firstStage(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "comments-fail"}, issue)
+	got, reason := (&Router{}).firstStage(context.Background(), app, Trigger{Type: "issue", IssueNumber: 1, Key: "comments-fail"}, issue)
 	if got != stagePlan {
 		t.Fatalf("firstStage with unreadable comments = %v, want %v", got, stagePlan)
+	}
+	if reason != "" {
+		t.Fatalf("firstStage reason = %q, want none for a planned issue", reason)
 	}
 	if runner.calls != 0 {
 		t.Fatalf("triage calls = %d, want 0", runner.calls)
@@ -470,17 +478,19 @@ func TestTriageCommentReadFailureKeepsThePlan(t *testing.T) {
 
 func TestBuildReasonNamesTheTrigger(t *testing.T) {
 	cases := []struct {
-		mode string
-		want string
+		mode   string
+		triage string
+		want   string
 	}{
-		{modeBuild, "mode=build"},
-		{modeAuto, "mode=auto, triage chose build"},
-		{"", "mode=auto, triage chose build"},
+		{modeBuild, "triage chose build", "mode=build"},
+		{modeAuto, "triage chose build", "mode=auto, triage chose build"},
+		{modeAuto, "triage failed", "mode=auto, triage failed"},
+		{modeAuto, "triage answer unreadable", "mode=auto, triage answer unreadable"},
+		{"", "triage chose build", "mode=auto, triage chose build"},
 	}
 	for _, c := range cases {
-		app := &AppContext{Repo: RepoConfig{Mode: c.mode}}
-		if got := buildReason(app); got != c.want {
-			t.Errorf("buildReason(mode=%q) = %q, want %q", c.mode, got, c.want)
+		if got := buildReason(c.mode, c.triage); got != c.want {
+			t.Errorf("buildReason(mode=%q, reason=%q) = %q, want %q", c.mode, c.triage, got, c.want)
 		}
 	}
 }
