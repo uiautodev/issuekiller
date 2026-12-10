@@ -45,6 +45,20 @@ const (
 // than the plan budget: 15 minutes cut off complete reviews at the last step.
 const defaultReviewTimeout = 30 * time.Minute
 
+// defaultSelfReviewRounds is the pre-PR (review, fix) budget when
+// selfReviewRounds is absent. One round keeps a normal issue at a self-review,
+// one repair and a confirming re-review.
+const defaultSelfReviewRounds = 1
+
+// selfReviewRounds is the configured pre-PR budget. A zero-value Config (tests
+// and older callers that build Config by hand) falls back to the default.
+func (c *Config) selfReviewRounds() int {
+	if c == nil || c.SelfReviewRounds <= 0 {
+		return defaultSelfReviewRounds
+	}
+	return c.SelfReviewRounds
+}
+
 var issueModes = []string{modePlan, modeBuild, modeAuto}
 
 func isSupportedIssueMode(mode string) bool {
@@ -106,13 +120,17 @@ type ReleaseConfig struct {
 }
 
 type Config struct {
-	File                  string
-	Repos                 []RepoConfig
-	Proxy                 string
-	UpdateProxy           string
-	PollInterval          time.Duration
-	Webhook               bool
-	MaxFixRounds          int
+	File         string
+	Repos        []RepoConfig
+	Proxy        string
+	UpdateProxy  string
+	PollInterval time.Duration
+	Webhook      bool
+	MaxFixRounds int
+	// SelfReviewRounds caps the pre-PR (self-review, fix) loop. Unlike
+	// MaxFixRounds it is one knob: every round is a repair plus a confirming
+	// review, so the token cost grows faster than a check retry.
+	SelfReviewRounds      int
 	PlanParallel          int
 	ImplementParallel     int
 	SelfUpdate            bool
@@ -168,16 +186,19 @@ type rawConfig struct {
 	// UpdateProxy is a release-download mirror prefix (for example
 	// https://gh-proxy.com) that is prepended to the GitHub asset URL when the
 	// direct download fails. It is not an HTTP proxy: it only affects updates.
-	UpdateProxy       string `json:"updateProxy"`
-	PollIntervalSec   int    `json:"pollIntervalSec"`
-	Webhook           *bool  `json:"webhook"`
-	WorktreeRoot      string `json:"worktreeRoot"`
-	MaxFixRounds      int    `json:"maxFixRounds"`
-	PlanParallel      int    `json:"planParallel"`
-	ImplementParallel int    `json:"implementParallel"`
-	SelfUpdate        bool   `json:"selfUpdate"`
-	FollowMaster      bool   `json:"followMaster"`
-	WebPort           int    `json:"webPort"`
+	UpdateProxy     string `json:"updateProxy"`
+	PollIntervalSec int    `json:"pollIntervalSec"`
+	Webhook         *bool  `json:"webhook"`
+	WorktreeRoot    string `json:"worktreeRoot"`
+	MaxFixRounds    int    `json:"maxFixRounds"`
+	// SelfReviewRounds is the pre-PR (self-review, fix) budget. Absent or zero
+	// means one round.
+	SelfReviewRounds  int  `json:"selfReviewRounds"`
+	PlanParallel      int  `json:"planParallel"`
+	ImplementParallel int  `json:"implementParallel"`
+	SelfUpdate        bool `json:"selfUpdate"`
+	FollowMaster      bool `json:"followMaster"`
+	WebPort           int  `json:"webPort"`
 	// MaxParallel is the old name for implementParallel.
 	MaxParallel         int `json:"maxParallel"`
 	PlanTimeoutMin      int `json:"planTimeoutMin"`
@@ -388,6 +409,7 @@ func loadConfig(file string) (*Config, error) {
 		PollInterval:      time.Duration(raw.PollIntervalSec) * time.Second,
 		Webhook:           true,
 		MaxFixRounds:      raw.MaxFixRounds,
+		SelfReviewRounds:  raw.SelfReviewRounds,
 		PlanParallel:      raw.PlanParallel,
 		ImplementParallel: raw.ImplementParallel,
 		SelfUpdate:        raw.SelfUpdate,
@@ -411,6 +433,9 @@ func loadConfig(file string) (*Config, error) {
 	}
 	if cfg.MaxFixRounds == 0 {
 		cfg.MaxFixRounds = 3
+	}
+	if cfg.SelfReviewRounds <= 0 {
+		cfg.SelfReviewRounds = defaultSelfReviewRounds
 	}
 	if raw.ImplementParallel == 0 && raw.MaxParallel != 0 {
 		cfg.ImplementParallel = raw.MaxParallel

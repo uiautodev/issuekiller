@@ -248,6 +248,7 @@ Non-zero exit or missing lines → see failures.
 | `proxy` | | direct | `socks5h://host:port` (remote DNS for git, `socks5://` for Go clients), `socks5://`, `http://`, or `https://` |
 
 Optional: `pollIntervalSec` (30), `webhook` (true), `maxFixRounds` (3),
+`selfReviewRounds` (1 — the pre-PR self-review/fix loop),
 `planParallel` (5) and `implementParallel` (1), both **per repository**,
 `selfUpdate` (false), `followMaster` (false), `updateProxy` (empty = direct only), `webPort` (0 = off;
 `8787` serves the dashboard on 127.0.0.1), `planTimeoutMin` (15),
@@ -330,12 +331,12 @@ The same switch also gives a PR this daemon opens one last check: after the
 local checks pass and before the branch is pushed, a read-only self-review runs
 in a fresh agent session over the branch diff. Findings it raises are handed to
 the implementation session, fixed, re-checked and committed; that repair loop
-runs at most 1 round (`selfReviewMaxRounds`) and stops as soon as a re-check
-approves. Each round posts a short progress note on the issue thread, so the
-owner can tell the self-check is working before the PR exists. Budget for the
-worst case: 2 self-reviews (each `planTimeoutMin`) plus
-1 repair round, and every repair reruns `runChecksWithFixes`, which may add up
-to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
+runs at most `selfReviewRounds` rounds (default 1) and stops as soon as a
+re-check approves. Each round posts a short progress note on the issue thread,
+so the owner can tell the self-check is working before the PR exists. Budget for
+the worst case: up to `selfReviewRounds` + 1 self-reviews (each `planTimeoutMin`) plus
+`selfReviewRounds` repair rounds, and every repair reruns `runChecksWithFixes`,
+which may add up to `maxFixRounds` fix runs (`implementTimeoutMin` each). A single issue can
 therefore occupy the implement worker for hours; the `implementParallel` worker
 count is what keeps such an issue from stalling the rest of the queue. The PR
 body and the “implemented” comment record whether the branch was clean, how many

@@ -1778,8 +1778,9 @@ type selfReviewOutcome struct {
 	Missing bool
 	// Applied reports that at least one repair round ran.
 	Applied bool
-	// Rounds is how many repair rounds ran, capped at selfReviewMaxRounds. The
-	// PR body renders it so the approver knows how much of the budget was spent.
+	// Rounds is how many repair rounds ran, capped at the configured
+	// selfReviewRounds. The PR body renders it so the approver knows how much
+	// of the budget was spent.
 	Rounds int
 	// Final is the last verdict: the first one unless a repair triggered a
 	// re-check, in which case it reports what is left.
@@ -1794,14 +1795,14 @@ type selfReviewOutcome struct {
 }
 
 // selfReviewSteps is the seam between the decision logic and the agents: tests
-// count rounds without a coding-agent CLI, a worktree or checks.
+// count rounds without a coding-agent CLI, a worktree or checks. maxRounds is
+// the configured budget; zero falls back to defaultSelfReviewRounds.
 type selfReviewSteps struct {
-	review func(ctx context.Context) (reviewResult, bool)
+	maxRounds int
+	review    func(ctx context.Context) (reviewResult, bool)
 	// repair applies the findings in the implement session, reruns the checks
 	// and commits the result.
 	repair func(ctx context.Context, instructions string) ([]CheckResult, bool, error)
-	// maxRounds overrides selfReviewMaxRounds in tests; zero keeps the real cap.
-	maxRounds int
 }
 
 // selfReviewNeedsFix reports whether the self-check asks for a repair round:
@@ -1810,23 +1811,16 @@ func selfReviewNeedsFix(review reviewResult) bool {
 	return len(review.Findings) > 0 || reviewVerdict(review.Verdict) == "request_changes"
 }
 
-// selfReviewMaxRounds caps the automatic repair rounds before a PR opens. It is
-// deliberately not tied to maxFixRounds: those rounds repair failing checks,
-// while these repair review findings. One round keeps a normal issue to a
-// self-review, one repair and a confirming re-review; a branch that still has
-// findings after that goes to the approver with them listed instead of spending
-// more agent sessions.
-const selfReviewMaxRounds = 1
-
-// runSelfReview runs the pre-PR self-check with up to selfReviewMaxRounds
-// repair rounds: each round applies the findings, reruns the checks and reviews
-// again, so only an exhausted budget or a failure leaves findings open. A
-// review that fails to produce review.json only sets Missing: the self-check is
-// a quality gate, not a task, so it must never keep the PR from being opened.
+// runSelfReview runs the pre-PR self-check with up to steps.maxRounds repair
+// rounds (defaultSelfReviewRounds when unset): each round applies the findings,
+// reruns the checks and reviews again, so only an exhausted budget or a failure
+// leaves findings open. A review that fails to produce review.json only sets
+// Missing: the self-check is a quality gate, not a task, so it must never keep
+// the PR from being opened.
 func runSelfReview(ctx context.Context, steps selfReviewSteps) selfReviewOutcome {
 	maxRounds := steps.maxRounds
 	if maxRounds <= 0 {
-		maxRounds = selfReviewMaxRounds
+		maxRounds = defaultSelfReviewRounds
 	}
 	out := selfReviewOutcome{Attempted: true, ChecksOK: true, FinalOK: true}
 	review, ok := steps.review(ctx)
@@ -2166,11 +2160,13 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 	// The last quality gate before the PR exists. The bot's own PRs are skipped
 	// by the automatic review (no concurrent push on the branch, no review of
 	// itself), so the branch is checked here instead, with up to
-	// selfReviewMaxRounds repair rounds.
+	// selfReviewRounds repair rounds.
 	note := selfReviewOutcome{}
 	if app.Repo.AutoReview && !issueCancelled(app, number) {
+		selfReviewRounds := app.Cfg.selfReviewRounds()
 		round, fixRound := 0, 0
 		note = runSelfReview(ctx, selfReviewSteps{
+			maxRounds: selfReviewRounds,
 			review: func(ctx context.Context) (reviewResult, bool) {
 				round++
 				return runSelfReviewAgent(ctx, app, issue, worktree, branch, runDir, round)
@@ -2181,7 +2177,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 				// place the owner can see that a round is running. Nothing is
 				// stored as a status comment: a 👍 here must not retry the task.
 				_, _ = app.GH.PostComment(ctx, app.Repo.FullName, number, strings.Join([]string{
-					fmt.Sprintf(app.text(number, "implement.self_review.repair.title"), fixRound, selfReviewMaxRounds),
+					fmt.Sprintf(app.text(number, "implement.self_review.repair.title"), fixRound, selfReviewRounds),
 					"",
 					app.text(number, "implement.self_review.repair.hint"),
 				}, "\n"))
@@ -2189,7 +2185,7 @@ func doImplement(ctx context.Context, app *AppContext, trigger Trigger, issue Is
 			},
 		})
 		app.Log.Info("self-review %s#%d: rounds=%d/%d applied=%t missing=%t",
-			app.Repo.FullName, number, note.Rounds, selfReviewMaxRounds, note.Applied, note.Missing)
+			app.Repo.FullName, number, note.Rounds, selfReviewRounds, note.Applied, note.Missing)
 		if note.Err != nil {
 			blockIssue(ctx, app, number, fmt.Errorf("self-review repair: %w", note.Err))
 			return

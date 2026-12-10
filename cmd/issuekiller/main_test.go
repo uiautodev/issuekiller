@@ -605,6 +605,31 @@ func TestLoadConfigReviewTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadConfigSelfReviewRounds(t *testing.T) {
+	cases := []struct {
+		body string
+		want int
+	}{
+		{`{"repos":["me/app"]}`, defaultSelfReviewRounds},
+		{`{"repos":["me/app"],"selfReviewRounds":0}`, defaultSelfReviewRounds},
+		{`{"repos":["me/app"],"selfReviewRounds":3}`, 3},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+		if cfg.SelfReviewRounds != c.want {
+			t.Fatalf("%s: selfReviewRounds = %d, want %d", c.body, cfg.SelfReviewRounds, c.want)
+		}
+	}
+}
+
 func TestLoadConfigRelease(t *testing.T) {
 	body := `{"repos":{"me/app":{"release":{"enabled":true,"intervalDays":3}},"me/plain":{}}}`
 	dir := t.TempDir()

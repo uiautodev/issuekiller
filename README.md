@@ -93,9 +93,10 @@ labelled `enhancement` always plans; `mode: plan` always posts the plan and
   `blocked`, and the failure notice is posted even if the lifecycle label cannot
   be written. Before a PR opens, a read-only
   self-review of the branch runs in a fresh agent session; findings it raises
-  are fixed automatically in one repair round, then re-reviewed and announced
-  with a short progress comment on the issue — and the PR body says how many
-  rounds ran and what is left over.
+  are fixed automatically (one repair round by default, adjustable with
+  `selfReviewRounds`), then re-reviewed and announced with a short progress
+  comment on the issue — and the PR body says how many rounds ran and what is
+  left over.
   A restart also resumes merges interrupted after they enter the `merging` phase
   (once per PR per daemon run), including merges started with 👍.
 - **Driven by one comment.** Approve, change a PR, resolve conflicts, merge or
