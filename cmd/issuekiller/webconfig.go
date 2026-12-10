@@ -118,6 +118,7 @@ func (w *webServer) configDefaults() map[string]any {
 		"pollIntervalSec":     int(cfg.PollInterval / time.Second),
 		"webhook":             cfg.Webhook,
 		"maxFixRounds":        cfg.MaxFixRounds,
+		"selfReviewRounds":    cfg.selfReviewRounds(),
 		"planParallel":        cfg.PlanParallel,
 		"implementParallel":   cfg.ImplementParallel,
 		"planTimeoutMin":      int(cfg.PlanTimeout / time.Minute),

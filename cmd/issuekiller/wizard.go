@@ -37,6 +37,7 @@ type wizardConfig struct {
 	PollIntervalSec     int      `json:"pollIntervalSec,omitempty"`
 	Webhook             *bool    `json:"webhook,omitempty"`
 	MaxFixRounds        int      `json:"maxFixRounds,omitempty"`
+	SelfReviewRounds    int      `json:"selfReviewRounds,omitempty"`
 	PlanParallel        int      `json:"planParallel,omitempty"`
 	ImplementParallel   int      `json:"implementParallel,omitempty"`
 	PlanTimeoutMin      int      `json:"planTimeoutMin,omitempty"`
@@ -655,6 +656,9 @@ func buildWizardJSON(answers wizardConfig) ([]byte, error) {
 	if answers.MaxFixRounds != 0 && answers.MaxFixRounds != 3 {
 		output["maxFixRounds"] = answers.MaxFixRounds
 	}
+	if answers.SelfReviewRounds != 0 && answers.SelfReviewRounds != defaultSelfReviewRounds {
+		output["selfReviewRounds"] = answers.SelfReviewRounds
+	}
 	if answers.PlanParallel != 0 && answers.PlanParallel != 5 {
 		output["planParallel"] = answers.PlanParallel
 	}
@@ -768,6 +772,7 @@ func loadWizardDefaults(file string) wizardConfig {
 		PollIntervalSec:     30,
 		Webhook:             &webhook,
 		MaxFixRounds:        3,
+		SelfReviewRounds:    defaultSelfReviewRounds,
 		PlanParallel:        5,
 		ImplementParallel:   1,
 		PlanTimeoutMin:      15,
@@ -799,6 +804,9 @@ func loadWizardDefaults(file string) wizardConfig {
 	if raw.MaxFixRounds > 0 {
 		defaults.MaxFixRounds = raw.MaxFixRounds
 	}
+	if raw.SelfReviewRounds > 0 {
+		defaults.SelfReviewRounds = raw.SelfReviewRounds
+	}
 	if raw.PlanParallel > 0 {
 		defaults.PlanParallel = raw.PlanParallel
 	}
@@ -817,7 +825,7 @@ func loadWizardDefaults(file string) wizardConfig {
 	defaults.WorktreeRoot = strings.TrimSpace(raw.WorktreeRoot)
 	defaults.Mode = strings.TrimSpace(raw.Mode)
 	defaults.hasAdvanced = raw.PollIntervalSec != 0 || raw.Webhook != nil ||
-		raw.MaxFixRounds != 0 || raw.PlanParallel != 0 || raw.ImplementParallel != 0 || raw.MaxParallel != 0 || raw.PlanTimeoutMin != 0 ||
+		raw.MaxFixRounds != 0 || raw.SelfReviewRounds != 0 || raw.PlanParallel != 0 || raw.ImplementParallel != 0 || raw.MaxParallel != 0 || raw.PlanTimeoutMin != 0 ||
 		raw.ImplementTimeoutMin != 0 || defaults.WorktreeRoot != ""
 
 	var keyed map[string]repoOptions
@@ -1009,6 +1017,7 @@ func runSetupWizard(file string, in io.Reader, out io.Writer) error {
 		answers.PollIntervalSec = 0
 		answers.Webhook = nil
 		answers.MaxFixRounds = 0
+		answers.SelfReviewRounds = 0
 		answers.PlanParallel = 0
 		answers.ImplementParallel = 0
 		answers.PlanTimeoutMin = 0

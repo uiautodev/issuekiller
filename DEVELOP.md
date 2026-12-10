@@ -540,8 +540,9 @@ task finishes. A failed or unusable plan run deletes its session immediately.
    through `modify_pr.md`, reruns `runChecksWithFixes`, commits
    (`fix: address self-review findings for #n`) and reviews once more. That
    loop repeats while the review still raises a finding or asks for changes, up
-   to `selfReviewMaxRounds` (1) repair round — the second review ends the stage,
-   and its findings are the “remaining” ones. Each round first posts a short
+   to `selfReviewRounds` repair rounds (default 1, config key; the review after
+   the last repair ends the stage, and its findings are the “remaining” ones).
+   Each round first posts a short
    progress comment on the issue (the PR does not exist yet); it is a plain
    comment, not a status comment, so a 👍 on it retries nothing. A round whose
    local checks fail
@@ -963,8 +964,8 @@ request will never deliver the notice by retrying it.
 
 Parsed in `config.go`, documented in DEPLOY.md §4.1. Defaults that matter to
 the code: `pollIntervalSec` 30, `webhook` true, `maxFixRounds` 3 (local checks
-**and** CI repair rounds; the pre-PR self-check has its own constant
-`selfReviewMaxRounds` = 1), `planParallel` 5, `implementParallel` 1,
+**and** CI repair rounds; the pre-PR self-check has its own `selfReviewRounds`
+key, default 1), `planParallel` 5, `implementParallel` 1,
 `planTimeoutMin` 15, `reviewTimeoutMin` 30, `implementTimeoutMin` 60, `webPort` 0 (off), `selfUpdate`
 false, `updateProxy` empty (direct downloads only; a wrong or unreachable
 mirror is ignored), `worktreeRoot` = state dir, `language` `auto` (the coding
@@ -1286,7 +1287,7 @@ keeps tests quiet. Notable coverage:
 | `main_test.go` | proxy/env parsing, repo normalization (names, objects, object arrays), mentions and commands, quote stripping, question heuristic, closable phases, state-dir adoption of `~/.gh-issue-killer`, legacy env fallbacks, the `autoReview` default and opt-out, the review timeout default and its own key |
 | `comment_reply_test.go` | quote-reply commands, fall-through replies (bare mention, blocked question/notes/chatter, running/done/cancelled), note bounds and edit dedupe, non-approver mentions get 👀 only |
 | `prompts_test.go` | every embedded prompt loads and keeps its placeholders, the self-review prompt stays read-only and untrusted-data aware |
-| `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped at `selfReviewMaxRounds` (1), one progress comment per repair round, remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, each one-off review session cleaned while the implement session survives, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 1 round, missing file, `autoReview` off) |
+| `selfreview_test.go` | the pre-PR self-check verdict rule (findings or `request_changes`), the repair loop capped by the configured rounds, one progress comment per repair round, remaining findings recorded after the budget is spent, a missing `review.json` continuing to the PR, a failed re-check stopping, repair errors surfaced, each one-off review session cleaned while the implement session survives, the rendered section in both languages, and an end-to-end `doImplement` whose PR body carries the section (clean, repaired, capped at 1 round by default, missing file, `autoReview` off) |
 | `triage_test.go` | mode normalization, plan/build routing, the immediate-build default, `enhancement` forcing a plan (also over a triage build), `bug` winning over `enhancement`, a comment-read failure keeping the plan, a cancelled issue never building directly, the skip-plan reason distinguishing a triage verdict from triage failure and `mode=build`, triage answer parsing, explicit plan requests, direct-build start, and the one-off triage session being cleaned |
 | `runner_test.go` | per-agent argv construction (including codex `--json` and the `thread.started` id), opencode's `session delete` argv, removal of only the recorded Claude/Codex/Pi/omp session file (and Claude's sidecar directory, Codex's `session_index.jsonl` row) with unrelated ids kept, a batch clean deleting several ids in one pass, missing session stores treated as success, omp `PI_CONFIG_DIR` absolute/`~`/relative roots, Pi's absolute `settings.json` `sessionDir`, a cancelled cleanup context stopping the walk, overlong-record draining, stage timeout and stall kill (the timeout result flag, and a clamp that only applies when the stall budget is at or above the timeout), an exit with no stderr (`exited 1 (no stderr)`), the stderr tail flattened and capped for the comment, a signal death (`killed by signal 9`), and the stream error the CLI reported being added to that exit error (opencode's `ECONNREFUSED` provider event) with the token redacted before the 500-rune cut |
 | `session_cleanup_test.go` | done/cancel/closed-PR/reviewed-PR cleanup deletes every id in `SessionIDs`, the reviewed-PR path queues cleanup instead of deleting under a running job and falls back to direct cleanup without a router, the cleanup queue waits for an active CI job, rereads the store instead of a stale `doMerge` snapshot, clears both session fields, removes the finished worktree, and a failing delete still leaves the phase at `done`/`cancelled` |

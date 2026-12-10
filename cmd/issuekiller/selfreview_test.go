@@ -131,6 +131,7 @@ func TestRunSelfReviewCapsRepairRounds(t *testing.T) {
 		Findings: []reviewFinding{{Path: "b.go", Line: 3, Body: "still wrong"}},
 	}
 	out := runSelfReview(context.Background(), selfReviewSteps{
+		maxRounds: 3,
 		review: func(context.Context) (reviewResult, bool) {
 			reviews++
 			return finding, true
@@ -140,10 +141,10 @@ func TestRunSelfReviewCapsRepairRounds(t *testing.T) {
 			return nil, true, nil
 		},
 	})
-	if reviews != 2 || repairs != 1 {
-		t.Fatalf("reviews = %d, repairs = %d; want 2 and 1 (selfReviewMaxRounds caps the loop)", reviews, repairs)
+	if reviews != 4 || repairs != 3 {
+		t.Fatalf("reviews = %d, repairs = %d; want 4 and 3 (the configured rounds cap the loop)", reviews, repairs)
 	}
-	if !out.Applied || out.Rounds != 1 || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
+	if !out.Applied || out.Rounds != 3 || !out.FinalOK || !selfReviewNeedsFix(out.Final) {
 		t.Fatalf("outcome = %+v", out)
 	}
 }
@@ -552,7 +553,7 @@ func TestDoImplementSelfReview(t *testing.T) {
 				t.Fatalf("round comments = %d, want %d: %v", len(roundNotes), tc.wantRepair, comments)
 			}
 			for i, note := range roundNotes {
-				want := fmt.Sprintf("第 %d/%d 轮", i+1, selfReviewMaxRounds)
+				want := fmt.Sprintf("第 %d/%d 轮", i+1, app.Cfg.selfReviewRounds())
 				if !strings.Contains(note, want) {
 					t.Errorf("round comment %d missing %q:\n%s", i+1, want, note)
 				}
