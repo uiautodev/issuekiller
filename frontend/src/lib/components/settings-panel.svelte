@@ -18,6 +18,7 @@
 	import { showModalDialog } from '#lib/dialog.ts';
 	import { t } from '#lib/i18n.svelte.ts';
 	import { FALLBACK_AGENTS } from '#lib/project-config.ts';
+	import { parseRounds } from '#lib/rounds.ts';
 	import type {
 		AuthPayload,
 		ConfigPayload,
@@ -56,7 +57,7 @@
 	let configVersion = $state('–');
 	let configProblem = $state('');
 
-	let form = $state({ agent: 'opencode', model: '', proxy: '', webPort: '0', updateProxy: '', selfUpdate: false, followMaster: false });
+	let form = $state({ agent: 'opencode', model: '', proxy: '', webPort: '0', updateProxy: '', selfUpdate: false, followMaster: false, maxFixRounds: '3', selfReviewRounds: '1' });
 
 	let agents = $state<{ id: string; name?: string; version?: string }[]>([]);
 	let models = $state<string[]>([]);
@@ -157,6 +158,8 @@
 		form.updateProxy = String(pick(configDoc, 'updateProxy', ''));
 		form.selfUpdate = Boolean(pick(configDoc, 'selfUpdate', false));
 		form.followMaster = Boolean(pick(configDoc, 'followMaster', false));
+		form.maxFixRounds = String(pick(configDoc, 'maxFixRounds', 3));
+		form.selfReviewRounds = String(pick(configDoc, 'selfReviewRounds', 1));
 		models = [];
 		detected = null;
 		update = null;
@@ -188,6 +191,23 @@
 		doc.webPort = Number.isFinite(port) && port >= 0 && port <= 65535 ? Math.trunc(port) : 0;
 		doc.selfUpdate = form.selfUpdate;
 		doc.followMaster = form.followMaster;
+		// The number fields can be typed into 0 or 999 even with min/max, so the
+		// values are checked here; focus the first bad one instead of only
+		// writing a footer message, as native validation would.
+		const maxFixRounds = parseRounds(form.maxFixRounds);
+		if (maxFixRounds === null) {
+			document.getElementById('settings-max-fix-rounds')?.focus();
+			setFeedback(t('settings.roundsInvalid'), 'fail');
+			return;
+		}
+		const selfReviewRounds = parseRounds(form.selfReviewRounds);
+		if (selfReviewRounds === null) {
+			document.getElementById('settings-self-review-rounds')?.focus();
+			setFeedback(t('settings.roundsInvalid'), 'fail');
+			return;
+		}
+		doc.maxFixRounds = maxFixRounds;
+		doc.selfReviewRounds = selfReviewRounds;
 
 		busy = 'save';
 		setFeedback(t('settings.saving'));
@@ -562,6 +582,53 @@
 							<span class="text-xs tracking-[0.04em] text-muted-foreground">{t('settings.webPort')}</span>
 							<Input type="number" min="0" max="65535" step="1" placeholder="8787" bind:value={form.webPort} />
 						</label>
+					</div>
+
+					<div class="flex flex-wrap gap-3">
+						<div class="flex min-w-[150px] flex-1 flex-col gap-1">
+							<label
+								for="settings-max-fix-rounds"
+								class="text-xs tracking-[0.04em] text-muted-foreground"
+							>
+								{t('settings.maxFixRounds')}
+							</label>
+							<Input
+								id="settings-max-fix-rounds"
+								type="number"
+								min="1"
+								max="20"
+								step="1"
+								inputmode="numeric"
+								required
+								aria-describedby="settings-max-fix-rounds-hint"
+								bind:value={form.maxFixRounds}
+							/>
+							<span id="settings-max-fix-rounds-hint" class="text-xs text-muted-foreground">
+								{t('settings.maxFixRoundsHint')}
+							</span>
+						</div>
+						<div class="flex min-w-[150px] flex-1 flex-col gap-1">
+							<label
+								for="settings-self-review-rounds"
+								class="text-xs tracking-[0.04em] text-muted-foreground"
+							>
+								{t('settings.selfReviewRounds')}
+							</label>
+							<Input
+								id="settings-self-review-rounds"
+								type="number"
+								min="1"
+								max="20"
+								step="1"
+								inputmode="numeric"
+								required
+								aria-describedby="settings-self-review-rounds-hint"
+								bind:value={form.selfReviewRounds}
+							/>
+							<span id="settings-self-review-rounds-hint" class="text-xs text-muted-foreground">
+								{t('settings.selfReviewRoundsHint')}
+							</span>
+						</div>
 					</div>
 
 					<div class="flex flex-wrap items-end gap-3">

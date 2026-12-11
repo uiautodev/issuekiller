@@ -1140,7 +1140,8 @@ edge (bottom edge in the narrow row) so the state is not signalled by colour
 alone.
 
 The repositories no longer live in the settings dialog: it edits global keys
-only (agent, model, proxy, `webPort`, `selfUpdate`, `updateProxy`, `followMaster`)
+only (agent, model, proxy, `webPort`, `maxFixRounds`, `selfReviewRounds`,
+`selfUpdate`, `updateProxy`, `followMaster`)
 and passes the document's `repos` through untouched. Per-project options are in
 the project dialog below.
 
@@ -1191,8 +1192,8 @@ under `npm run test`.
 
 The config tab holds the global defaults and system knobs: coding agent (the
 same select, populated from `/api/detect`, keeping a configured agent that is
-not installed), model, proxy, `webPort`, `selfUpdate`, `followMaster` and
-`updateProxy`, and the
+not installed), model, proxy, `webPort`, `maxFixRounds`, `selfReviewRounds`,
+`selfUpdate`, `followMaster` and `updateProxy`, and the
 updates tab carries the version card, the update buttons and the System card.
 The login tab is the GitHub login: it shows the one-time
 code and authorization link, polls `/api/auth/device`, and keeps a paste-token
@@ -1316,8 +1317,9 @@ The dashboard is tested with its own toolchain: `npm --prefix frontend run check
 `frontend/src/lib/utils.test.ts` for the pure helpers such as `formatStars`,
 `frontend/src/lib/repos.test.ts` for the repo-list normaliser,
 `frontend/src/lib/phases.test.ts` for the waiting/finished phase rules shared
-with `phaseNeedsUser`, and `frontend/src/lib/project-config.test.ts` for the
-per-project read/write rules)
+with `phaseNeedsUser`, `frontend/src/lib/project-config.test.ts` for the
+per-project read/write rules, and `frontend/src/lib/rounds.test.ts` for the
+1–20 round-count bounds shared with `selfReviewRounds`)
 and
 `npm --prefix frontend run build`. Before changing styles,
 layout, tables, dialogs or theme handling, search the vendored
