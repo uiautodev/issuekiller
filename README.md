@@ -135,7 +135,8 @@ colours the log by level, and the header counts the tasks waiting for you
 (approval, merge, review or unblock), highlighting that number only when it is
 above zero. The settings panel has three tabs (login, config, updates)
 that show one card at a time. The config tab edits the global defaults (agent,
-model, proxy, update mirror, board port), the updates tab shows the daemon's
+model, proxy, update mirror, board port, check and self-review repair rounds),
+the updates tab shows the daemon's
 version, pid, identity, transport and config path, and per-project values stay
 out of the panel: each project has its own settings dialog. A separate
 **Projects** page (the 看板/项目 switch in the header, `/projects`) lists every

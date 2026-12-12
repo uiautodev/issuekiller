@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseRounds } from './rounds.ts';
+import { parseRounds, roundsOrDefault } from './rounds.ts';
 
 test('parseRounds accepts the boundaries and trims text', () => {
 	assert.equal(parseRounds('1'), 1);
@@ -18,4 +18,16 @@ test('parseRounds rejects zero, out-of-range, fractional and garbage values', ()
 	assert.equal(parseRounds(0), null);
 	assert.equal(parseRounds(21), null);
 	assert.equal(parseRounds(1.5), null);
+});
+
+test('roundsOrDefault keeps valid values and falls back for hand-edited config', () => {
+	assert.equal(roundsOrDefault('7', 3), 7);
+	assert.equal(roundsOrDefault(20, 1), 20);
+	// A value outside the form bounds must not freeze every settings save.
+	assert.equal(roundsOrDefault('0', 3), 3);
+	assert.equal(roundsOrDefault('30', 3), 3);
+	assert.equal(roundsOrDefault('', 1), 1);
+	assert.equal(roundsOrDefault('garbage', 1), 1);
+	assert.equal(roundsOrDefault(null, 3), 3);
+	assert.equal(roundsOrDefault({}, 1), 1);
 });

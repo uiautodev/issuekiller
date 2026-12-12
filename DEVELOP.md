@@ -192,7 +192,7 @@ dependencies.
 | `assets/sponsor.png` | WeChat reward QR code shown at the end of `README.zh-CN.md` (not part of the build) |
 | `desktop/` | separate Go module: Wails 3 shell (`main.go`, `engine.go`, `engine_test.go`, `process_*.go`) and `build/` packaging (icon rendered from `frontend/static/logo.svg`, `.app`, DMG) |
 | `.agents/skills/modern-web-guidance/`, `skills-lock.json` | vendored GoogleChrome modern-web-guidance skill (SKILL.md + `guides/`) and its pinned commit, Apache-2.0 / CC-BY-4.0; search it before changing dashboard CSS, layout, tables, dialogs or theme handling |
-| `frontend/` | SvelteKit SPA for the dashboard: Tailwind v4 + shadcn-svelte tokens, zh/en strings, routes and `$lib` API/i18n/theme/layout modules (`dialog.ts` wraps native dialogs and the light-dismiss fallback, `repos.ts` normalises the watched-repo list, `project-config.ts` reads/writes one project's overrides, `components/ui/select.svelte` is the dependency-free listbox select); `routes/projects/+page.svelte` is the projects screen (add/remove plus the bot's role per repo) and `components/project-settings-dialog.svelte` edits one project; `npm run build` writes `cmd/issuekiller/web/dist` |
+| `frontend/` | SvelteKit SPA for the dashboard: Tailwind v4 + shadcn-svelte tokens, zh/en strings, routes and `$lib` API/i18n/theme/layout modules (`dialog.ts` wraps native dialogs and the light-dismiss fallback, `repos.ts` normalises the watched-repo list, `project-config.ts` reads/writes one project's overrides, `rounds.ts` holds the 1–20 round-count bounds plus the load-time fallback shared by the settings form, `components/ui/select.svelte` is the dependency-free listbox select); `routes/projects/+page.svelte` is the projects screen (add/remove plus the bot's role per repo) and `components/project-settings-dialog.svelte` edits one project; `npm run build` writes `cmd/issuekiller/web/dist` |
 
 ## 5. State model and phases
 
@@ -1195,6 +1195,11 @@ same select, populated from `/api/detect`, keeping a configured agent that is
 not installed), model, proxy, `webPort`, `maxFixRounds`, `selfReviewRounds`,
 `selfUpdate`, `followMaster` and `updateProxy`, and the
 updates tab carries the version card, the update buttons and the System card.
+The round fields validate 1–20 in the submit handler, and the form is
+`novalidate` so the browser's own constraint bubble cannot pre-empt the
+translated message and field focus; a hand-edited count outside those bounds
+falls back to the daemon default on load instead of blocking every save, and a
+count left at its default is omitted from the saved document.
 The login tab is the GitHub login: it shows the one-time
 code and authorization link, polls `/api/auth/device`, and keeps a paste-token
 fallback; a successful login writes `~/.issuekiller/token` and restarts
@@ -1319,7 +1324,7 @@ The dashboard is tested with its own toolchain: `npm --prefix frontend run check
 `frontend/src/lib/phases.test.ts` for the waiting/finished phase rules shared
 with `phaseNeedsUser`, `frontend/src/lib/project-config.test.ts` for the
 per-project read/write rules, and `frontend/src/lib/rounds.test.ts` for the
-1–20 round-count bounds shared with `selfReviewRounds`)
+1–20 round-count bounds and load-time fallback shared with `selfReviewRounds`)
 and
 `npm --prefix frontend run build`. Before changing styles,
 layout, tables, dialogs or theme handling, search the vendored
