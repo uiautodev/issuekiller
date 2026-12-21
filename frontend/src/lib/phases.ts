@@ -31,6 +31,9 @@ export const PHASES: Record<string, PhaseMeta> = {
 	// step and a finished one fills it.
 	reviewing: { key: 'phase.reviewing', cls: 'working', step: 5 },
 	reviewed: { key: 'phase.reviewed', cls: 'waiting', step: 6 },
+	// The approver's 👍 on a review turns the waiting row into running work
+	// until the findings are applied (and merged) or the job parks.
+	reviewfixing: { key: 'phase.reviewFix', cls: 'working', step: 6 },
 	reviewfailed: { key: 'phase.reviewFailed', cls: 'blocked', step: 5 },
 	// The security scan stopped the flow: the row stays in the active list
 	// until a maintainer clears the label and re-reviews the PR.

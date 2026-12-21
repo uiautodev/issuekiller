@@ -102,8 +102,9 @@ labelled `enhancement` always plans; `mode: plan` always posts the plan and
 - **Driven by one comment.** Approve, change a PR, resolve conflicts, merge or
   cancel with a comment or 👍 — on any PR in a watched repo, not only its own.
 - **Multi-repo, no cross-blocking.** Each repository has its own agent, model,
-  approvers and queues, and CI runs on a separate queue, so one slow repo never
-  blocks another.
+  approvers and queues; CI runs on a separate queue and a clean, green merge
+  lands on its own lane, so one slow repo or implementation never blocks
+  another or a ready merge.
 - **Optional scheduled releases.** A repository can opt into publishing GitHub
   releases after its default branch moves: a `feat:` commit bumps the second
   version number, any other commit the third, once a day (or every few days) at
@@ -257,7 +258,9 @@ command sets `"autoReview": false`; a failed review is retried by a new push or
 tasks (reviewing / reviewed / failed) with the PR title and link, next to the
 issue tasks; a reviewed PR counts as waiting for you, because the review asks
 for the 👍 that fixes and merges it, and its row leaves the board once the PR is
-merged or closed. A failed review follows the hide-finished toggle.
+merged or closed. While that accepted fix is queued or running the row shows as
+“Applying review” — running work, not another decision for you. A failed review
+follows the hide-finished toggle.
 
 Every review also runs a deterministic security scan on the diff before the
 agent starts. A clean PR keeps the normal review and the project's tests. A diff
