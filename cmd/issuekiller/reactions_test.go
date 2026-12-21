@@ -87,6 +87,39 @@ func TestCheckReactionsAppliesReviewThumbOnce(t *testing.T) {
 	}
 }
 
+// A scan checks the fix key before reading ReviewCommentID again: a job that
+// consumed the prompt and dropped its key must not yield the stale id, and a
+// prompt cleared by the job must not be re-read even if the key is idle.
+func TestIdleReviewPromptRechecksAfterKeyIsIdle(t *testing.T) {
+	store := &Store{file: filepath.Join(t.TempDir(), "state.json"), state: State{Version: 1, Repos: map[string]*RepoState{}}}
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.ReviewCommentID = 77 })
+	router := &Router{
+		store:  store,
+		log:    NewSilentLogger(),
+		active: map[string]bool{},
+		queued: map[string]bool{},
+	}
+	fixKey := reviewFixKey("acme/app", 5)
+
+	router.active[fixKey] = true
+	if got := router.idleReviewPrompt("acme/app", 5); got != 0 {
+		t.Fatalf("prompt while fix is running = %d, want 0", got)
+	}
+	delete(router.active, fixKey)
+	router.queued[fixKey] = true
+	if got := router.idleReviewPrompt("acme/app", 5); got != 0 {
+		t.Fatalf("prompt while fix is queued = %d, want 0", got)
+	}
+	delete(router.queued, fixKey)
+	if got := router.idleReviewPrompt("acme/app", 5); got != 77 {
+		t.Fatalf("prompt after fix is idle = %d, want 77", got)
+	}
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) { st.ReviewCommentID = 0 })
+	if got := router.idleReviewPrompt("acme/app", 5); got != 0 {
+		t.Fatalf("consumed prompt = %d, want 0", got)
+	}
+}
+
 // A 👍 that is queued behind another task must survive until the fix runs: the
 // prompt id is the only record of the approval, so clearing it at enqueue time
 // (before the job is durable) loses the review on a restart.

@@ -1791,6 +1791,24 @@ func (r *Router) checkPRFeedback(ctx context.Context, app *AppContext) {
 	}
 }
 
+// idleReviewPrompt returns the stored review prompt a poll scan may read the
+// 👍 for, or 0 while a review-fix job owns it. The fix clears ReviewCommentID
+// in its defer before the worker drops the queue key, so the state sampled at
+// the top of the scan can still name an already consumed prompt: check the key
+// first, then re-read the prompt and confirm the key is still idle before
+// calling GitHub.
+func (r *Router) idleReviewPrompt(fullName string, number int) int64 {
+	key := reviewFixKey(fullName, number)
+	if r.jobPending(key) {
+		return 0
+	}
+	promptID := r.store.Issue(fullName, number).ReviewCommentID
+	if promptID == 0 || r.jobPending(key) {
+		return 0
+	}
+	return promptID
+}
+
 func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 	// Only tracked issues can carry a reaction target, so walk the state instead
 	// of listing every open issue. The listing itself was the daemon's biggest
@@ -1803,9 +1821,9 @@ func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 		// fix already owns the prompt (queued or running), do not read it again:
 		// the job clears the id when it is done, and a restart empties the maps
 		// so the same 👍 re-enqueues the fix instead of being lost.
-		if st.ReviewCommentID != 0 && !r.jobPending(reviewFixKey(app.Repo.FullName, number)) {
-			if login, ok := r.commentThumbsUp(ctx, app, st.ReviewCommentID); ok {
-				r.ackReaction(ctx, app, st.ReviewCommentID)
+		if promptID := r.idleReviewPrompt(app.Repo.FullName, number); promptID != 0 {
+			if login, ok := r.commentThumbsUp(ctx, app, promptID); ok {
+				r.ackReaction(ctx, app, promptID)
 				r.log.Info("review accepted by 👍 from @%s on %s#%d (poll)", login, app.Repo.FullName, number)
 				r.enqueueReviewFix(ctx, app, app.Repo.FullName, number, login)
 				continue

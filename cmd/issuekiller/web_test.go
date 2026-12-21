@@ -158,6 +158,57 @@ func TestWebSnapshotShowsReviewFixAsRunningWork(t *testing.T) {
 	}
 }
 
+// The fast merge lane reserves its own key; the issue row must still show the
+// merge as active or queued so the active filter and elapsed clock see it.
+func TestWebSnapshotCountsFastMergeOnIssueRow(t *testing.T) {
+	old := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = old })
+
+	for _, running := range []bool{true, false} {
+		name := "queued"
+		if running {
+			name = "active"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, err := LoadStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.UpdateIssue("o/r", 5, func(state *IssueState) {
+				state.Phase = "merging"
+				state.PRNumber = 50
+				state.PRURL = "https://example.com/pull/50"
+				state.Issue = &IssueMeta{Title: "merge me", URL: "https://example.com/5"}
+			})
+			router := &Router{
+				active: map[string]bool{},
+				queued: map[string]bool{},
+			}
+			key := mergeJobKey("o/r", 5)
+			if running {
+				router.active[key] = true
+			} else {
+				router.queued[key] = true
+			}
+			cfg := &Config{File: "config.json", PlanParallel: 5, ImplementParallel: 1, Repos: []RepoConfig{{FullName: "o/r", CodingAgent: "opencode"}}}
+			web := &webServer{cfg: cfg, router: router, store: store, log: NewSilentLogger()}
+
+			snapshot := web.snapshot()
+			if len(snapshot.Tasks) != 1 {
+				t.Fatalf("tasks = %d, want 1", len(snapshot.Tasks))
+			}
+			task := snapshot.Tasks[0]
+			if task.Kind != "issue" || task.Number != 5 || task.Phase != "merging" {
+				t.Fatalf("task = %+v", task)
+			}
+			if task.Active != running || task.Queued == running {
+				t.Fatalf("active = %v, queued = %v, want running = %v", task.Active, task.Queued, running)
+			}
+		})
+	}
+}
+
 func reviewTask(t *testing.T, snapshot webSnapshot, number int) webTask {
 	t.Helper()
 	for _, task := range snapshot.Tasks {

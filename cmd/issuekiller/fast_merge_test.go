@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -155,6 +156,160 @@ func TestFastMergeFallsBackWhenMergeAPIRefuses(t *testing.T) {
 	})
 }
 
+func directMergeRouter(store *Store) (*Router, *repoPool) {
+	pool := &repoPool{
+		plan:    make(chan routerJob, 4),
+		work:    make(chan routerJob, 4),
+		merge:   make(chan routerJob, 4),
+		ci:      make(chan routerJob, 4),
+		cleanup: make(chan routerJob, 4),
+	}
+	router := &Router{
+		store:   store,
+		log:     NewSilentLogger(),
+		pools:   map[string]*repoPool{"acme/app": pool},
+		active:  map[string]bool{},
+		queued:  map[string]bool{},
+		cancels: map[string]context.CancelFunc{},
+	}
+	return router, pool
+}
+
+func mergingTestIssue(t *testing.T) *Store {
+	t.Helper()
+	store := &Store{file: filepath.Join(t.TempDir(), "state.json"), state: State{Version: 1, Repos: map[string]*RepoState{}}}
+	store.UpdateIssue("acme/app", 5, func(st *IssueState) {
+		st.Phase = "merging"
+		st.PRNumber = 50
+		st.PRURL = "https://github.com/acme/app/pull/50"
+		st.Branch = "agent/issue-5"
+	})
+	return store
+}
+
+// A pending work, CI or review-fix job owns the issue: the merge lane hands
+// the merge to the work queue instead of racing that job or merging in front
+// of it.
+func TestMergeLaneFallsBackWhenIssueJobIsPending(t *testing.T) {
+	workKey := "acme/app#5"
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"work", workKey},
+		{"ci", workKey + "#ci"},
+		{"review fix", reviewFixKey("acme/app", 50)},
+	}
+	for _, tc := range cases {
+		for _, running := range []bool{true, false} {
+			name := tc.name + " queued"
+			if running {
+				name = tc.name + " running"
+			}
+			t.Run(name, func(t *testing.T) {
+				store := mergingTestIssue(t)
+				gh, calls := newFakeAPI(t, fastMergeHandler(true, false))
+				app := &AppContext{
+					Cfg:   &Config{MaxFixRounds: 1},
+					Repo:  RepoConfig{FullName: "acme/app", Approvers: []string{"owner"}},
+					Local: &LocalRepo{Base: "master"},
+					GH:    gh,
+					Store: store,
+					Log:   NewSilentLogger(),
+				}
+				router, pool := directMergeRouter(store)
+				if running {
+					router.active[tc.key] = true
+				} else {
+					router.queued[tc.key] = true
+				}
+
+				router.runMergeLane(context.Background(), app, "acme/app", 5, Trigger{
+					Type: "reaction", IssueNumber: 5, Sender: "owner", Key: "merge-test",
+				})
+
+				if !router.jobPending(workKey) {
+					t.Fatal("the merge was not handed to the work queue")
+				}
+				wantQueued := 0
+				if tc.key != workKey {
+					wantQueued = 1
+				}
+				if got := len(pool.work); got != wantQueued {
+					t.Fatalf("queued work jobs = %d, want %d", got, wantQueued)
+				}
+				if got := store.Issue("acme/app", 5).Phase; got != "merging" {
+					t.Fatalf("phase = %q, want merging while the fallback waits", got)
+				}
+				for _, call := range calls.snapshot() {
+					if strings.HasSuffix(call.path, "/pulls/50") ||
+						(call.method == http.MethodPut && strings.HasSuffix(call.path, "/merge")) {
+						t.Fatalf("pending %s job was bypassed: %+v", tc.name, call)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A PR merged or closed before the lane ran finishes through its terminal
+// path without falling back to the heavy merge flow.
+func TestMergeLaneHandlesClosedPR(t *testing.T) {
+	cases := []struct {
+		name      string
+		merged    bool
+		wantPhase string
+	}{
+		{"already merged", true, "done"},
+		{"closed unmerged", false, "cancelled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := mergingTestIssue(t)
+			gh, calls := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/issues/5":
+					_ = json.NewEncoder(w).Encode(map[string]any{"number": 5, "state": "open"})
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/50":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"number": 50, "state": "closed", "merged": tc.merged,
+					})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/labels"):
+					_ = json.NewEncoder(w).Encode([]any{})
+				default:
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				}
+			})
+			app := &AppContext{
+				Cfg:   &Config{MaxFixRounds: 1},
+				Repo:  RepoConfig{FullName: "acme/app", Approvers: []string{"owner"}},
+				Local: &LocalRepo{Dir: t.TempDir(), Base: "master"},
+				GH:    gh,
+				Store: store,
+				Log:   NewSilentLogger(),
+			}
+			router, pool := directMergeRouter(store)
+
+			router.runMergeLane(context.Background(), app, "acme/app", 5, Trigger{
+				Type: "reaction", IssueNumber: 5, Sender: "owner", Key: "merge-test",
+			})
+
+			got := store.Issue("acme/app", 5)
+			if got.Phase != tc.wantPhase {
+				t.Fatalf("phase = %q, want %q", got.Phase, tc.wantPhase)
+			}
+			if len(pool.work) != 0 {
+				t.Fatalf("closed PR queued %d work jobs, want 0", len(pool.work))
+			}
+			for _, call := range calls.snapshot() {
+				if call.method == http.MethodPut && strings.HasSuffix(call.path, "/merge") {
+					t.Fatalf("closed PR was sent to the merge API: %+v", call)
+				}
+			}
+		})
+	}
+}
+
 func TestFastMergeReady(t *testing.T) {
 	conclusion := func(value string) *string { return &value }
 	pr := PullRequest{
@@ -164,41 +319,56 @@ func TestFastMergeReady(t *testing.T) {
 	pr.Base.Ref = "master"
 
 	cases := []struct {
-		name  string
-		pr    func(*PullRequest)
-		runs  CheckRuns
-		ready bool
+		name     string
+		pr       func(*PullRequest)
+		runs     CheckRuns
+		required []string
+		ready    bool
 	}{
 		{"green", func(*PullRequest) {}, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
 			{Name: "test", Status: "completed", Conclusion: conclusion("success")},
-		}}, true},
+		}}, nil, true},
 		{"draft", func(p *PullRequest) { p.Draft = true }, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
 			{Name: "test", Status: "completed", Conclusion: conclusion("success")},
-		}}, false},
+		}}, nil, false},
 		{"conflict", func(p *PullRequest) {
 			p.Mergeable = boolPtr(false)
 			p.MergeableState = "dirty"
 		}, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
 			{Name: "test", Status: "completed", Conclusion: conclusion("success")},
-		}}, false},
+		}}, nil, false},
 		{"pending check", func(*PullRequest) {}, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
 			{Name: "test", Status: "in_progress"},
-		}}, false},
+		}}, nil, false},
 		{"failed check", func(*PullRequest) {}, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
 			{Name: "test", Status: "completed", Conclusion: conclusion("failure")},
-		}}, false},
-		{"no checks yet", func(*PullRequest) {}, CheckRuns{}, false},
+		}}, nil, false},
+		{"no checks yet", func(*PullRequest) {}, CheckRuns{}, nil, false},
+		{"required check green ignores unrelated failure", func(*PullRequest) {}, CheckRuns{TotalCount: 2, CheckRuns: []CheckRun{
+			{Name: "test", Status: "completed", Conclusion: conclusion("success")},
+			{Name: "lint", Status: "completed", Conclusion: conclusion("failure")},
+		}}, []string{"test"}, true},
+		{"required check failed", func(*PullRequest) {}, CheckRuns{TotalCount: 2, CheckRuns: []CheckRun{
+			{Name: "test", Status: "completed", Conclusion: conclusion("failure")},
+			{Name: "lint", Status: "completed", Conclusion: conclusion("success")},
+		}}, []string{"test"}, false},
+		{"required check missing", func(*PullRequest) {}, CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
+			{Name: "test", Status: "completed", Conclusion: conclusion("success")},
+		}}, []string{"other"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := pr
 			tc.pr(&candidate)
 			gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, "/check-runs") {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/protection/required_status_checks"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"contexts": tc.required})
+				case strings.HasSuffix(r.URL.Path, "/check-runs"):
 					_ = json.NewEncoder(w).Encode(tc.runs)
-					return
+				default:
+					w.WriteHeader(http.StatusOK)
 				}
-				w.WriteHeader(http.StatusOK)
 			})
 			app := &AppContext{
 				Repo: RepoConfig{FullName: "acme/app"},
@@ -211,3 +381,77 @@ func TestFastMergeReady(t *testing.T) {
 		})
 	}
 }
+
+// A local commit that was never pushed to the PR branch would be dropped by
+// the fast path; readiness must reject it and let doMerge publish it.
+func TestFastMergeReadyRejectsStrandedWorktreeCommit(t *testing.T) {
+	ctx := context.Background()
+	env := append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	seed := filepath.Join(root, "seed")
+	work := filepath.Join(root, "work")
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		if _, err := gitWorktree(ctx, dir, env, 30*time.Second, false, args...); err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+	}
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(root, "init", "-q", "--bare", remote)
+	mustGit(root, "init", "-q", "-b", "master", seed)
+	write(seed, "a.txt", "one\n")
+	mustGit(seed, "add", "a.txt")
+	mustGit(seed, "commit", "-q", "-m", "seed")
+	mustGit(seed, "remote", "add", "origin", remote)
+	mustGit(seed, "push", "-q", "origin", "master")
+	mustGit(seed, "checkout", "-q", "-b", "agent/issue-5")
+	write(seed, "b.txt", "two\n")
+	mustGit(seed, "add", "b.txt")
+	mustGit(seed, "commit", "-q", "-m", "pr change")
+	mustGit(seed, "push", "-q", "origin", "agent/issue-5")
+	prSHA := gitOutput(ctx, seed, env, time.Minute, "rev-parse", "HEAD")
+	mustGit(root, "clone", "-q", "-b", "agent/issue-5", remote, work)
+
+	gh, _ := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check-runs") {
+			_ = json.NewEncoder(w).Encode(CheckRuns{TotalCount: 1, CheckRuns: []CheckRun{
+				{Name: "test", Status: "completed", Conclusion: stringPtr("success")},
+			}})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	app := &AppContext{
+		Repo:  RepoConfig{FullName: "acme/app"},
+		Local: &LocalRepo{HTTPSURL: remote, Base: "master"},
+		GH:    gh,
+		Log:   NewSilentLogger(),
+	}
+	st := IssueState{Worktree: work, Branch: "agent/issue-5"}
+	pr := PullRequest{
+		Number: 50, State: "open", Mergeable: boolPtr(true), MergeableState: "clean",
+	}
+	pr.Head.SHA = prSHA
+	pr.Base.Ref = "master"
+
+	if !fastMergeReady(ctx, app, st, pr) {
+		t.Fatal("a clean worktree at the PR head should be ready for the fast path")
+	}
+	write(work, "c.txt", "local only\n")
+	mustGit(work, "add", "c.txt")
+	mustGit(work, "commit", "-q", "-m", "unpushed")
+	if fastMergeReady(ctx, app, st, pr) {
+		t.Fatal("a stranded local commit must force the full merge flow")
+	}
+}
+
+func stringPtr(value string) *string { return &value }

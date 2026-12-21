@@ -593,7 +593,12 @@ func (w *webServer) snapshot() webSnapshot {
 			snapshot.Tasks = append(snapshot.Tasks, task)
 			continue
 		}
-		active, queued := routerState.Active[key], routerState.Queued[key]
+		mergeKey := mergeJobKey(item.Repo, item.Number)
+		mergeActive, mergeQueued := routerState.Active[mergeKey], routerState.Queued[mergeKey]
+		// The fast merge lane has its own key, but it is still this issue's
+		// work: count it so the active filter and elapsed clock see the merge.
+		active := routerState.Active[key] || mergeActive
+		queued := routerState.Queued[key] || mergeQueued
 		// Old watermarks were stored with phase "new" by UpdateIssue; hide
 		// those unless there is real work behind them.
 		if state.Phase == "new" && !active && !queued && state.Plan == "" && state.PRNumber == 0 {

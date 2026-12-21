@@ -1074,7 +1074,10 @@ come from `Phase`, review rows from `ReviewPhase` (`reviewing`, `reviewed`,
 `reviewfailed`, `reviewflagged`) and carry the PR title/link. A review row whose
 `#reviewfix` job is queued or running shows the derived phase `reviewfixing`
 (“修复审查意见”): the approver already answered, so the row belongs to the
-working set (and to the `active` filter) rather than to `waiting`. Finished rows
+working set (and to the `active` filter) rather than to `waiting`. An issue row
+counts both its work key and the fast merge key `<repo>#<issue>#merge` for
+`Active`/`Queued`, so the fast merge lane keeps the row on the active filter and
+its elapsed clock running. Finished rows
 include `done`, `cancelled` and `reviewfailed`, so the hide-finished toggle also
 clears review history; `reviewed` and `reviewflagged` rows are never hidden
 because both wait for a human decision, and a reviewed row disappears only when
@@ -1317,9 +1320,9 @@ keeps tests quiet. Notable coverage:
 | `modifypr_test.go` | which PR heads can be pushed (same repo, fork with allow-edits-by-maintainers) |
 | `comment_edit_test.go` | edited comments are reprocessed, plain repeats stay deduped |
 | `approve_phase_test.go` | 👍 and merge move the phase as soon as they are accepted |
-| `fast_merge_test.go` | clean/green fast merge bypasses a busy work queue, conflicts / API refusals fall back to the work queue, and fast-readiness rejects draft, conflict, pending, failed and missing checks |
+| `fast_merge_test.go` | clean/green fast merge bypasses a busy work queue, conflicts / API refusals / pending work, CI and review-fix jobs fall back to the work queue, merged and closed PRs finish without the work queue, and fast-readiness rejects draft, conflict, pending, failed, missing and required checks plus a stranded worktree commit |
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
-| `reactions_test.go` | polled 👍 on the review prompt (approver only, kept in the state until the fix job finishes so a restart can re-enqueue it, not re-read while the job is queued/running, and cleared after the job is done) |
+| `reactions_test.go` | polled 👍 on the review prompt (approver only, kept in the state until the fix job finishes so a restart can re-enqueue it, not re-read while the job is queued/running, the prompt re-read after the key is idle so a consumed id cannot re-enqueue the fix, and cleared after the job is done) |
 | `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries, an armed network retry is not bypassed by the approved plan's 👍 through either the poll or the reaction webhook, and neither path adopts the plan while a failure notice is still owed |
 | `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age, and a reviewed row is dropped by the poll and by the startup scan once its PR is closed while an unlisted row is kept |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
@@ -1338,7 +1341,7 @@ keeps tests quiet. Notable coverage:
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |
 | `watcher_test.go` | `Store` round-trip, `ReviewedSHA` persistence for auto-review dedup, `ReviewPhase` persistence with an empty issue phase, `retryFetch` recovering a transient webhook read and giving up after the last attempt or a canceled stream |
-| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, a `reviewed` PR counting as waiting while a failed review does not, an approved review's `#reviewfix` job rendering as `reviewfixing` (queued or active) and leaving `waiting`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
+| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, a `reviewed` PR counting as waiting while a failed review does not, an approved review's `#reviewfix` job rendering as `reviewfixing` (queued or active) and leaving `waiting`, the fast merge key counted as an issue row's `Active`/`Queued`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
 | `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation and its fallback to the configured repo list, `/api/update` payload, snapshot without a router |
