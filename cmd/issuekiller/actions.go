@@ -1112,8 +1112,10 @@ func recordReviewedPR(ctx context.Context, app *AppContext, number int, reviewID
 }
 
 // reviewInstructions turns a posted review into an edit instruction. A zero
-// reviewID falls back to the most recent review by the bot.
-func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, reviewID int64) (string, error) {
+// reviewID falls back to the most recent review by the bot. directMerge is true
+// only when the review approved the PR and found nothing to change: the 👍
+// accepts the PR itself, so no coding agent needs to run.
+func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, reviewID int64) (instructions string, directMerge bool, err error) {
 	review := Review{ID: reviewID}
 	if reviewID != 0 {
 		if fetched, err := app.GH.GetReview(ctx, app.Repo.FullName, pr.Number, reviewID); err == nil {
@@ -1123,7 +1125,7 @@ func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, re
 	if review.ID == 0 {
 		reviews, err := app.GH.ListReviews(ctx, app.Repo.FullName, pr.Number)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		for i := len(reviews) - 1; i >= 0; i-- {
 			if strings.EqualFold(reviews[i].User.Login, app.AgentLogin) {
@@ -1133,7 +1135,7 @@ func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, re
 		}
 	}
 	if review.ID == 0 {
-		return "", nil
+		return "", false, nil
 	}
 	comments, err := app.GH.ListReviewComments(ctx, app.Repo.FullName, pr.Number)
 	if err != nil {
@@ -1158,10 +1160,52 @@ func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, re
 		out.WriteString(fmt.Sprintf("\n- %s — %s", location, comment.Body))
 		findings++
 	}
-	if findings == 0 && summary == "" {
-		return "", nil
+	// An approving review with no inline or fallback findings has nothing to
+	// apply; its summary is praise, not an edit instruction. Parsing the
+	// rendered body keeps this working for reviews stored before the daemon
+	// knew their verdict. A failed comment listing is not proof of a clean
+	// review, so it keeps the old modify path.
+	if err == nil && postedReviewVerdict(review.Body) == "approve" && findings == 0 && !reviewBodyHasFindings(review.Body) {
+		return "", true, nil
 	}
-	return out.String(), nil
+	if findings == 0 && summary == "" {
+		return "", false, nil
+	}
+	return out.String(), false, nil
+}
+
+// postedReviewVerdict reads the verdict badge renderReviewBody wrote. It scans
+// from the end because the authoritative badge is appended after the model's
+// free-form summary, which may itself quote or echo a **Verdict:** line. A
+// zero verdict means the body was not rendered by this daemon.
+func postedReviewVerdict(body string) string {
+	lines := strings.Split(body, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "**Verdict:**") {
+			continue
+		}
+		value := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "**Verdict:**")))
+		for _, word := range []string{"approve", "request changes", "comment"} {
+			if strings.Contains(value, word) {
+				return reviewVerdict(word)
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+// reviewBodyHasFindings detects the fallback list findingsFallback appends
+// when findings could not be attached inline. Check both languages: the
+// prompt language can change between posting the review and the 👍.
+func reviewBodyHasFindings(body string) bool {
+	for _, lang := range []string{"zh", "en"} {
+		if strings.Contains(body, scaffoldText(lang, "review.inline_title")) {
+			return true
+		}
+	}
+	return false
 }
 
 // reviewSummary strips the review wrapper (heading, verdict badge, security
