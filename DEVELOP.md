@@ -225,7 +225,11 @@ fixes and merges the PR, so the row is one of the board's “needs me” tasks a
 is only dropped when the PR is no longer open (`clearReviewRow`, from the poll
 listing, the startup scan's closed listing, or its one-off read of a row that
 listing did not mention) — a merge done on GitHub, a closed PR or a PR GitHub
-removed as spam never leaves a row nobody can settle.
+removed as spam never leaves a row nobody can settle. Once the 👍 is accepted,
+`ReviewCommentID` stays stored until the `#reviewfix` job finishes, and the
+dashboard renders the review row as `reviewfixing` (a working phase it derives
+from that job key, not a stored `ReviewPhase`) instead of asking for the same
+decision again.
 
 | phase | meaning | who sets it |
 | --- | --- | --- |
@@ -392,17 +396,23 @@ Other rules:
   and its inline comments (`reviewInstructions`) and runs `doModifyPR` with
   `autoMerge` on the PR. This exists because GitHub has no reactions API for
   review bodies, so the daemon posts a small follow-up comment that carries the
-  thumbs-up. The prompt id is cleared when consumed, so the poller does not
-  restart the fix on every scan. The thumbs-up is the merge approval: once the
-  fix is pushed and the gate passes, `mergeReviewedPR` lands the PR without a
-  second confirmation (`doMergePR`), and `finishMergedPR` clears the labels and
-  marks a tracked issue that opened the PR as `done`. Its session/worktree
-  cleanup is queued on a dedicated cleanup worker, after that issue's work and CI
-  jobs; the merge job never removes a worktree an active CI repair still uses.
-  Closing the PR before the merge lands stops it. When `SecurityRisk` is
-  `malicious`, `enqueueReviewFix`,
-  `mergeReviewedPR` and `doMergePR` refuse and reply with the security block
-  comment instead: a 👍 and an explicit merge command cannot override it.
+  thumbs-up. The prompt id is kept until the `#reviewfix` job finishes: the work
+  can queue behind another task, and a daemon restart empties both job maps, so
+  the stored id is what lets `checkReactions` find the same 👍 again and
+  re-enqueue the fix instead of losing an already approved review. While the job
+  is queued or running, `checkReactions` skips the prompt (the job owns it), so
+  the ack and the log line are not repeated every 30 s; a shutdown leaves the id
+  in place for the next process, and any other return clears it (only if it still
+  matches the prompt the job started for). The thumbs-up is the merge approval:
+  once the fix is pushed and the gate passes, `mergeReviewedPR` lands the PR
+  without a second confirmation (`doMergePR`), and `finishMergedPR` clears the
+  labels and marks a tracked issue that opened the PR as `done`. Its
+  session/worktree cleanup is queued on a dedicated cleanup worker, after that
+  issue's work and CI jobs; the merge job never removes a worktree an active CI
+  repair still uses. Closing the PR before the merge lands stops it. When
+  `SecurityRisk` is `malicious`, `enqueueReviewFix`, `mergeReviewedPR` and
+  `doMergePR` refuse and reply with the security block comment instead: a 👍 and
+  an explicit merge command cannot override it.
 - Reaction events are not always delivered, so `checkReactions` (30 s poller)
   re-checks 👍 on the plan comment, the PR announcement, the review prompt and
   a blocked task's status comment; reviewed PRs are not in a task phase, so the
@@ -445,37 +455,50 @@ Other rules:
 
 ## 7. Job scheduler (`router.go`)
 
-Per repository there are four queues, each with its own worker goroutines:
+Per repository there are five queues, each with its own worker goroutines:
 
 | stage | workers | used for |
 | --- | --- | --- |
 | `stagePlan` | `planParallel` (5) | planning (detached worktree) |
-| `stageWork` | `implementParallel` (1) | implement, revise, merge |
+| `stageWork` | `implementParallel` (1) | implement, revise, heavy merge (conflicts / CI) |
+| `stageMerge` | `mergeWorkers` (2) | fast-path merge of a clean, green PR |
 | `stageCI` | `ciWorkers` (2) | post-push CI settle, including repairs |
 | `stageCleanup` | `cleanupWorkers` (1) | post-merge session/worktree cleanup |
 
 Rules that keep it safe:
 
 - A job key is `<repo>#<issue>` (dedupe: a second command for a busy issue is
-  skipped). CI jobs use `<repo>#<issue>#ci`; the plan-skipping starts use
+  skipped). The fast merge lane uses `<repo>#<issue>#merge`; it checks the work
+  key too, so it cannot start while a work job owns the issue. If the lane has
+  to fall back to `doMerge`, that job takes `<repo>#<issue>` on the work queue.
+  CI jobs use `<repo>#<issue>#ci`; the plan-skipping starts use
   `<repo>#<issue>#bug` and `<repo>#<issue>#build`, so they still run on the
   work queue under the implementation slot; PR reviews (manual and automatic)
   use `<repo>#<pr>#review` on the plan queue.
-- `cancelActive` cancels every key from `issueJobKeys` (plan/work, CI and the
-  plan-skipping `#bug`/`#build` starts); `HandleClosed` waits for all of them
-  before the worktree is removed, so cleanup never races a running agent.
-- A merge waits for the issue's CI job (`waitCISettle`) before touching the
-  worktree. Two agents never edit one worktree at the same time.
-- Work jobs also hold a per-PR lock (`Router.serialize`): the issue flow
-  (`<repo>#<issue>` revise/merge) and the PR flow (`<repo>#<pr>#reviewfix`,
-  `<repo>#<pr>#mergepr`) reach the same branch under different keys, so a
-  review fix and a revision used to push concurrently and the slower one was
-  rejected as a non-fast-forward, parking the issue as `blocked`. The lock is
-  taken when the job starts, after the state lookup that maps an issue to its
-  PR. CI settle jobs are deliberately excluded: a merge job waits for its CI
-  job, so both taking the lock would deadlock.
+- `cancelActive` cancels every key from `issueJobKeys` (plan/work, fast merge,
+  CI and the plan-skipping `#bug`/`#build` starts); `HandleClosed` waits for all
+  of them before the worktree is removed, so cleanup never races a running
+  agent.
+- A merge that needs the full flow waits for the issue's CI job (`waitCISettle`)
+  before touching the worktree. Two agents never edit one worktree at the same
+  time.
+- Work jobs and fast merge jobs also hold a per-PR lock (`Router.serialize`):
+  the issue flow (`<repo>#<issue>` revise/merge) and the PR flow
+  (`<repo>#<pr>#reviewfix`, `<repo>#<pr>#mergepr`) reach the same branch under
+  different keys, so a review fix and a revision used to push concurrently and
+  the slower one was rejected as a non-fast-forward, parking the issue as
+  `blocked`. The lock is taken when the job starts, after the state lookup that
+  maps an issue to its PR. CI settle jobs are deliberately excluded: a merge
+  job waits for its CI job, so both taking the lock would deadlock.
 - The CI queue exists so a slow gate never occupies the implementation slot;
   the coding stage only enqueues and returns.
+- The merge queue exists so a clean, green PR can land immediately instead of
+  waiting behind a long implementation on the single work worker. The lane
+  checks mergeability and checks itself; a conflict, pending/red CI, no check
+  runs yet, a stranded worktree commit or an active CI/PR job hands the issue to
+  the work queue for the full `doMerge` loop. A merge-API refusal also hands it
+  back to the work queue, so the base moving between the check and the merge is
+  still resolved.
 - The cleanup queue exists so `finishMergedPR` (a PR `#mergepr` work job) never
   deletes an issue worktree or session while that issue's CI repair is still
   running. Its job waits for every `issueJobKeys` entry, rechecks the terminal
@@ -646,7 +669,16 @@ the invitation (and the label) once the PR is open and every check is green,
 then clears the flag. Without that debt a green PR would stay on `working` with
 no comment to 👍 and nothing would resume it.
 
-**Merge** (`doMerge`) — a loop that keeps the branch landable:
+**Merge** (`doMerge`) — approved merges first go through the fast merge lane
+(`enqueueIssueMerge` / `runMergeLane`). `fastMergeReady` accepts the shortcut
+only when GitHub already reports the PR open, mergeable and conflict-free,
+every gating check run is completed green, the head is known and the issue's
+worktree holds no stranded commit; the lane also refuses while a work, CI or
+review-fix job is pending. `doFastMerge` then sets the working label, calls
+`MergePR` and finishes the issue through `finishMergedIssue`, skipping the
+worktree and agent entirely. If `MergePR` refuses (for example the base moved
+between the check and the merge) or any condition is missing, the lane enqueues
+`enqueueHeavyMerge` on the work queue, which runs the loop below:
 
 1. **Conflicts** — when `mergeBlockedByConflicts` sees `mergeable_state: dirty`
    (or an unmergeable PR), `resolveConflicts` fetches the base, runs
@@ -1039,7 +1071,13 @@ needs the approver (`awaiting_approval`, `pr_open`, `blocked`, `reviewed`,
 `reviewflagged`, see `phaseNeedsUser`); the board can be filtered by phase, by
 project (the repo dropdown) and by free text. Tasks have a `kind`: issue rows
 come from `Phase`, review rows from `ReviewPhase` (`reviewing`, `reviewed`,
-`reviewfailed`, `reviewflagged`) and carry the PR title/link. Finished rows
+`reviewfailed`, `reviewflagged`) and carry the PR title/link. A review row whose
+`#reviewfix` job is queued or running shows the derived phase `reviewfixing`
+(“修复审查意见”): the approver already answered, so the row belongs to the
+working set (and to the `active` filter) rather than to `waiting`. An issue row
+counts both its work key and the fast merge key `<repo>#<issue>#merge` for
+`Active`/`Queued`, so the fast merge lane keeps the row on the active filter and
+its elapsed clock running. Finished rows
 include `done`, `cancelled` and `reviewfailed`, so the hide-finished toggle also
 clears review history; `reviewed` and `reviewflagged` rows are never hidden
 because both wait for a human decision, and a reviewed row disappears only when
@@ -1118,7 +1156,8 @@ toggle hides `done`, `cancelled` and failed-review tasks on top of the other
 filters; it is on by default, so the board opens on active work. A `reviewed`
 row is not “finished” for the toggle: it waits for the approver's 👍 like a
 `pr_open` row waits for a merge, and the daemon removes it once the PR is no
-longer open.
+longer open. While the accepted 👍 is being applied, `reviewfixing` keeps the
+row on the board as running work.
 
 The task drawer and the settings panel are native `<dialog>` elements opened
 with `showModal()`: the browser owns focus containment, `Esc`, focus return and
@@ -1281,8 +1320,9 @@ keeps tests quiet. Notable coverage:
 | `modifypr_test.go` | which PR heads can be pushed (same repo, fork with allow-edits-by-maintainers) |
 | `comment_edit_test.go` | edited comments are reprocessed, plain repeats stay deduped |
 | `approve_phase_test.go` | 👍 and merge move the phase as soon as they are accepted |
+| `fast_merge_test.go` | clean/green fast merge bypasses a busy work queue, conflicts / API refusals / pending work, CI and review-fix jobs fall back to the work queue, merged and closed PRs finish without the work queue, and fast-readiness rejects draft, conflict, pending, failed, missing and required checks plus a stranded worktree commit |
 | `messages_test.go` | scaffolding catalogs, `app.text` resolution, language detection |
-| `reactions_test.go` | polled 👍 on the review prompt (approver only, consumed once) |
+| `reactions_test.go` | polled 👍 on the review prompt (approver only, kept in the state until the fix job finishes so a restart can re-enqueue it, not re-read while the job is queued/running, the prompt re-read after the key is idle so a consumed id cannot re-enqueue the fix, and cleared after the job is done) |
 | `reaction_ack_test.go` | 👀 acknowledgment, status comment id remembered, 👍 on it retries, an armed network retry is not bypassed by the approved plan's 👍 through either the poll or the reaction webhook, and neither path adopts the plan while a failure notice is still owed |
 | `poll_scan_test.go` | periodic scans start from tracked issues and cost no request when nothing is pending; the poll auto-review fallback enqueues once per head, honors a pending review request once, and is skipped when the repo opts out; PR comments are re-read to recover a dropped webhook, stale PR comments are recorded without being acted on, issue comments are never skipped by age, and a reviewed row is dropped by the poll and by the startup scan once its PR is closed while an unlisted row is kept |
 | `blocked_ci_test.go` | green-check detection, auto-resume of CI-blocked tasks and interrupted merges, guard exits staying retryable, the per-PR resume bound, a closed issue/closed PR ending the task with cleanup, and the merge-job flag rule, other reasons untouched |
@@ -1301,7 +1341,7 @@ keeps tests quiet. Notable coverage:
 | `plan_test.go` | plan text trimming |
 | `watch_test.go` | config reload fires on valid edits, ignores invalid ones |
 | `watcher_test.go` | `Store` round-trip, `ReviewedSHA` persistence for auto-review dedup, `ReviewPhase` persistence with an empty issue phase, `retryFetch` recovering a transient webhook read and giving up after the last attempt or a canceled stream |
-| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, a `reviewed` PR counting as waiting while a failed review does not, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
+| `web_test.go` | dashboard snapshot only lists tracked tasks and lists review-only PRs as `kind: review` rows with their `ReviewPhase`, a `reviewed` PR counting as waiting while a failed review does not, an approved review's `#reviewfix` job rendering as `reviewfixing` (queued or active) and leaving `waiting`, the fast merge key counted as an issue row's `Active`/`Queued`, `/api/issue` serves those review rows, `/api/open-url` validation and browser handoff, embedded SPA serving (index, hashed assets, cache headers, 404s, SPA fallback, unbuilt-frontend hint) |
 | `oauth_test.go` | Device Flow pending/slow_down/expired, token file 0600, refresh success/failure, credential precedence, 401 retry, login/paste endpoints, login panel markup |
 | `openurl_test.go` | per-platform browser command, no shell, injected runner |
 | `webconfig_test.go` | `/api/config` validation/round-trip/origin check, `release` defaults and rejection, `/api/detect` degradation and its fallback to the configured repo list, `/api/update` payload, snapshot without a router |

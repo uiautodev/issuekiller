@@ -3126,6 +3126,81 @@ func resolveConflictsIn(ctx context.Context, app *AppContext, target conflictTar
 	}
 	return nil
 }
+
+// fastMergeReady reports whether the PR already has no conflicts and every
+// gating check run has finished green, so it can be squash-merged without
+// touching the worktree or running an agent. Missing or still-running checks,
+// unknown mergeability, a stranded local commit or an unreadable check list
+// all fall back to the full doMerge flow.
+func fastMergeReady(ctx context.Context, app *AppContext, st IssueState, pr PullRequest) bool {
+	if pr.State != "open" || pr.Draft || pr.Mergeable == nil || !*pr.Mergeable ||
+		mergeBlockedByConflicts(pr) || pr.Head.SHA == "" {
+		return false
+	}
+	names, err := app.GH.RequiredChecks(ctx, app.Repo.FullName, pr.Base.Ref)
+	if err != nil {
+		return false
+	}
+	required := make(map[string]bool, len(names))
+	for _, name := range names {
+		required[name] = true
+	}
+	runs, err := app.GH.ListCheckRuns(ctx, app.Repo.FullName, pr.Head.SHA)
+	// An empty list may mean "no CI" or "checks not created yet"; without
+	// waiting we cannot tell, so leave it to waitForChecks on the work path.
+	if err != nil || len(runs.CheckRuns) == 0 {
+		return false
+	}
+	gated := 0
+	for _, run := range runs.CheckRuns {
+		if !checkRunGates(run.Name, required) {
+			continue
+		}
+		gated++
+		conclusion := ""
+		if run.Conclusion != nil {
+			conclusion = *run.Conclusion
+		}
+		if run.Status != "completed" || !checkConclusionGreen(conclusion) {
+			return false
+		}
+	}
+	if gated == 0 {
+		return false
+	}
+	if st.Worktree == "" {
+		return true
+	}
+	if app.Local == nil {
+		return false
+	}
+	ahead, _, err := worktreeAheadOfPR(ctx, st.Worktree, app.Local, st.Branch, pr.Head.SHA)
+	return err == nil && !ahead
+}
+
+// doFastMerge lands a PR that fastMergeReady already checked. It returns false
+// without posting a failure notice when the merge API refuses the request (for
+// example the base moved between the check and the merge); the caller then
+// hands the issue to the heavy doMerge loop on the work queue.
+func doFastMerge(ctx context.Context, app *AppContext, trigger Trigger, issue Issue, st IssueState) bool {
+	number := issue.Number
+	app.Log.Info("merge start for %s#%d (PR %d, fast path)", app.Repo.FullName, number, st.PRNumber)
+	react(ctx, app, trigger, "hooray")
+	app.GH.SetAgentState(ctx, app.Repo.FullName, number, workingLabel)
+	merged, mergeErr := app.GH.MergePR(ctx, app.Repo.FullName, st.PRNumber)
+	if mergeErr != nil || !merged.Merged {
+		detail := merged.Message
+		if mergeErr != nil {
+			detail = mergeErr.Error()
+		}
+		app.Log.Info("fast merge %s#%d did not land (%s); falling back to the merge gate",
+			app.Repo.FullName, number, sanitize(detail))
+		return false
+	}
+	finishMergedIssue(ctx, app, number, st)
+	return true
+}
+
 func doMerge(ctx context.Context, app *AppContext, trigger Trigger, issue Issue, st IssueState) {
 	number := issue.Number
 	app.Log.Info("merge start for %s#%d (PR %d)", app.Repo.FullName, number, st.PRNumber)

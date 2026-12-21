@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestWebSnapshotOnlyListsTrackedTasks(t *testing.T) {
@@ -100,6 +102,122 @@ func TestWebSnapshotListsPullRequestReviews(t *testing.T) {
 	if snapshot.Repos[0].Counts["reviewing"] != 1 || snapshot.Repos[0].Counts["reviewed"] != 1 {
 		t.Fatalf("repo review counts = %+v", snapshot.Repos[0].Counts)
 	}
+}
+
+func TestWebSnapshotShowsReviewFixAsRunningWork(t *testing.T) {
+	old := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = old })
+
+	store, err := LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetPRMeta("o/r", 7, &IssueMeta{Title: "apply review", URL: "https://example.com/pull/7"})
+	store.SetReviewPhase("o/r", 7, "reviewed")
+
+	cfg := &Config{File: "config.json", PlanParallel: 5, ImplementParallel: 1, Repos: []RepoConfig{{FullName: "o/r", CodingAgent: "opencode"}}}
+	router := NewRouter(&Config{PlanParallel: 1, ImplementParallel: 1}, map[string]*AppContext{"o/r": {}}, "bot", store, NewSilentLogger())
+	web := &webServer{cfg: cfg, router: router, store: store, log: NewSilentLogger()}
+
+	block := make(chan struct{})
+	router.enqueue("o/r", "o/r#99", stageWork, func(context.Context) { <-block })
+	deadline := time.Now().Add(2 * time.Second)
+	for !router.Snapshot().Active["o/r#99"] {
+		if time.Now().After(deadline) {
+			t.Fatal("the blocking job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	started := make(chan struct{})
+	router.enqueue("o/r", reviewFixKey("o/r", 7), stageWork, func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+	})
+
+	// Queued behind the other work: still the approver's accepted 👍, so it
+	// must be listed as working instead of falling back to "reviewed".
+	task := reviewTask(t, web.snapshot(), 7)
+	if task.Phase != "reviewfixing" || task.PhaseLabel != "修复审查意见" || !task.Queued || task.Active {
+		t.Fatalf("queued review fix = %+v", task)
+	}
+	if snapshot := web.snapshot(); snapshot.Waiting != 0 {
+		t.Fatalf("waiting = %d, want a running review fix to stop asking the approver", snapshot.Waiting)
+	}
+
+	close(block)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the review fix never started")
+	}
+	task = reviewTask(t, web.snapshot(), 7)
+	if task.Phase != "reviewfixing" || !task.Active || task.Queued {
+		t.Fatalf("running review fix = %+v", task)
+	}
+}
+
+// The fast merge lane reserves its own key; the issue row must still show the
+// merge as active or queued so the active filter and elapsed clock see it.
+func TestWebSnapshotCountsFastMergeOnIssueRow(t *testing.T) {
+	old := stateDirOverride
+	stateDirOverride = t.TempDir()
+	t.Cleanup(func() { stateDirOverride = old })
+
+	for _, running := range []bool{true, false} {
+		name := "queued"
+		if running {
+			name = "active"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, err := LoadStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.UpdateIssue("o/r", 5, func(state *IssueState) {
+				state.Phase = "merging"
+				state.PRNumber = 50
+				state.PRURL = "https://example.com/pull/50"
+				state.Issue = &IssueMeta{Title: "merge me", URL: "https://example.com/5"}
+			})
+			router := &Router{
+				active: map[string]bool{},
+				queued: map[string]bool{},
+			}
+			key := mergeJobKey("o/r", 5)
+			if running {
+				router.active[key] = true
+			} else {
+				router.queued[key] = true
+			}
+			cfg := &Config{File: "config.json", PlanParallel: 5, ImplementParallel: 1, Repos: []RepoConfig{{FullName: "o/r", CodingAgent: "opencode"}}}
+			web := &webServer{cfg: cfg, router: router, store: store, log: NewSilentLogger()}
+
+			snapshot := web.snapshot()
+			if len(snapshot.Tasks) != 1 {
+				t.Fatalf("tasks = %d, want 1", len(snapshot.Tasks))
+			}
+			task := snapshot.Tasks[0]
+			if task.Kind != "issue" || task.Number != 5 || task.Phase != "merging" {
+				t.Fatalf("task = %+v", task)
+			}
+			if task.Active != running || task.Queued == running {
+				t.Fatalf("active = %v, queued = %v, want running = %v", task.Active, task.Queued, running)
+			}
+		})
+	}
+}
+
+func reviewTask(t *testing.T, snapshot webSnapshot, number int) webTask {
+	t.Helper()
+	for _, task := range snapshot.Tasks {
+		if task.Number == number && task.Kind == "review" {
+			return task
+		}
+	}
+	t.Fatalf("no review row for #%d in %+v", number, snapshot.Tasks)
+	return webTask{}
 }
 
 func TestWebIssueServesPullRequestReview(t *testing.T) {

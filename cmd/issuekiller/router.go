@@ -213,9 +213,15 @@ type jobStage int
 const (
 	stagePlan jobStage = iota
 	stageWork
+	stageMerge
 	stageCI
 	stageCleanup
 )
+
+// mergeWorkers run the fast merge lane. A clean, green pull request merges
+// here without waiting for the implementation slot; anything that needs
+// conflict resolution or CI repair is handed back to the work queue.
+const mergeWorkers = 2
 
 // ciWorkers is how many pull-request CI settles may run per repository. They
 // live on their own queue so a slow CI never occupies an implementation slot.
@@ -234,6 +240,7 @@ type routerJob struct {
 type repoPool struct {
 	plan    chan routerJob
 	work    chan routerJob
+	merge   chan routerJob
 	ci      chan routerJob
 	cleanup chan routerJob
 }
@@ -290,6 +297,7 @@ func NewRouter(cfg *Config, contexts map[string]*AppContext, agentLogin string, 
 		pool := &repoPool{
 			plan:    make(chan routerJob, 32),
 			work:    make(chan routerJob, 32),
+			merge:   make(chan routerJob, 32),
 			ci:      make(chan routerJob, 32),
 			cleanup: make(chan routerJob, 32),
 		}
@@ -299,6 +307,9 @@ func NewRouter(cfg *Config, contexts map[string]*AppContext, agentLogin string, 
 		}
 		for i := 0; i < workWorkers; i++ {
 			go router.worker(pool.work)
+		}
+		for i := 0; i < mergeWorkers; i++ {
+			go router.worker(pool.merge)
 		}
 		for i := 0; i < ciWorkers; i++ {
 			go router.worker(pool.ci)
@@ -424,12 +435,25 @@ func (r *Router) enqueue(fullName, key string, stage jobStage, fn func(context.C
 // the job is actually accepted: a duplicate dropped by the dedup must not
 // leave a phase whose owner (the job holding the key) never runs.
 func (r *Router) enqueueBefore(fullName, key string, stage jobStage, before func(), fn func(context.Context)) bool {
+	return r.enqueueBeforeBusy(fullName, key, "", stage, before, fn)
+}
+
+// enqueueBeforeBusy is enqueueBefore with an extra key that also blocks the
+// job: the fast merge lane reserves a key of its own while the issue's work
+// key is still the one a heavy merge uses on the work queue.
+func (r *Router) enqueueBeforeBusy(fullName, key, busyKey string, stage jobStage, before func(), fn func(context.Context)) bool {
 	jobCtx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	if r.active[key] || r.queued[key] {
 		r.mu.Unlock()
 		cancel()
 		r.log.Debug("skip duplicate job %s", key)
+		return false
+	}
+	if busyKey != "" && (r.active[busyKey] || r.queued[busyKey]) {
+		r.mu.Unlock()
+		cancel()
+		r.log.Debug("skip duplicate job %s", busyKey)
 		return false
 	}
 	pool := r.pools[fullName]
@@ -450,6 +474,10 @@ func (r *Router) enqueueBefore(fullName, key string, stage jobStage, before func
 	switch stage {
 	case stagePlan:
 		queue = pool.plan
+	case stageMerge:
+		if pool.merge != nil {
+			queue = pool.merge
+		}
 	case stageCI:
 		queue = pool.ci
 	case stageCleanup:
@@ -466,7 +494,7 @@ func (r *Router) enqueueBefore(fullName, key string, stage jobStage, before func
 // blocked. CI settle jobs are deliberately excluded, because a merge job waits
 // for its CI job and both taking the lock would deadlock.
 func (r *Router) serialize(fullName, key string, stage jobStage, fn func(context.Context)) func(context.Context) {
-	if stage != stageWork {
+	if stage != stageWork && stage != stageMerge {
 		return fn
 	}
 	return func(ctx context.Context) {
@@ -544,7 +572,13 @@ func (r *Router) cancelActive(fullName string, number int) {
 // issueJobKeys lists every job key that may hold an agent for one issue.
 func issueJobKeys(fullName string, number int) []string {
 	key := fmt.Sprintf("%s#%d", fullName, number)
-	return []string{key, key + "#ci", key + "#bug", key + "#build"}
+	return []string{key, key + "#ci", key + "#bug", key + "#build", mergeJobKey(fullName, number)}
+}
+
+// mergeJobKey is the fast merge lane's key for an issue. The heavy fallback
+// still uses the issue's work key when it enters the work queue.
+func mergeJobKey(fullName string, number int) string {
+	return fmt.Sprintf("%s#%d#merge", fullName, number)
 }
 
 // waitCISettle makes a merge wait for the issue's background CI job, so two
@@ -716,6 +750,13 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	}
 }
 
+// reviewFixKey names the job that applies a review's findings to its pull
+// request. It is a key of its own because the reviewed row waits for the
+// approver, then turns into running work once the 👍 arrives.
+func reviewFixKey(fullName string, number int) string {
+	return fmt.Sprintf("%s#%d#reviewfix", fullName, number)
+}
+
 // enqueueReviewFix applies the findings of the PR's latest bot review, which is
 // what 👍 on the review prompt means.
 func (r *Router) enqueueReviewFix(ctx context.Context, app *AppContext, fullName string, number int, login string) {
@@ -730,13 +771,27 @@ func (r *Router) enqueueReviewFix(ctx context.Context, app *AppContext, fullName
 		refuseSecurityRisk(ctx, app, number)
 		return
 	}
-	// Forget the prompt once consumed: the 👍 stays on the comment, and the
-	// poller would otherwise start the same fix on every scan.
-	app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
-		state.ReviewCommentID = 0
-	})
-	key := fmt.Sprintf("%s#%d#reviewfix", fullName, number)
+	// Remember the prompt this job consumes. It stays in the state until the
+	// job is done on purpose: the work can queue behind another task, and a
+	// daemon restart empties both job maps. As long as the id is stored,
+	// checkReactions finds the same 👍 after the restart and re-enqueues the
+	// fix; clearing it here lost an approved review for good (#131, #132).
+	promptID := r.store.Issue(fullName, number).ReviewCommentID
+	key := reviewFixKey(fullName, number)
 	r.enqueue(fullName, key, stageWork, func(jobCtx context.Context) {
+		defer func() {
+			if jobCtx.Err() != nil {
+				// Shutting down: leave the prompt for the next process.
+				return
+			}
+			app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
+				// Only consume the prompt this job was started for: a newer
+				// review may already have posted a fresh one.
+				if state.ReviewCommentID == promptID {
+					state.ReviewCommentID = 0
+				}
+			})
+		}()
 		issue, err := app.GH.GetIssue(jobCtx, fullName, number)
 		if err != nil || issue.State != "open" {
 			return
@@ -879,7 +934,7 @@ func (r *Router) retryBlockedCI(ctx context.Context, app *AppContext) {
 			continue
 		}
 		key := fmt.Sprintf("%s#%d", app.Repo.FullName, number)
-		if r.jobPending(key) {
+		if r.jobPending(key) || r.jobPending(mergeJobKey(app.Repo.FullName, number)) {
 			// The retry (or another action for this issue) already owns the key;
 			// no scan work is useful until it finishes.
 			continue
@@ -1215,22 +1270,26 @@ func (r *Router) jobPending(key string) bool {
 	return r.active[key] || r.queued[key]
 }
 
+// checkConclusionGreen reports whether a completed check run passed.
+func checkConclusionGreen(conclusion string) bool {
+	switch conclusion {
+	case "success", "neutral", "skipped":
+		return true
+	}
+	return false
+}
+
 // checksAllGreen reports whether every check run finished successfully.
 func checksAllGreen(runs CheckRuns) bool {
 	if len(runs.CheckRuns) == 0 {
 		return false
 	}
 	for _, run := range runs.CheckRuns {
-		if run.Status != "completed" {
-			return false
-		}
 		conclusion := ""
 		if run.Conclusion != nil {
 			conclusion = *run.Conclusion
 		}
-		switch conclusion {
-		case "success", "neutral", "skipped":
-		default:
+		if run.Status != "completed" || !checkConclusionGreen(conclusion) {
 			return false
 		}
 	}
@@ -1549,22 +1608,81 @@ func (r *Router) enqueueApprove(ctx context.Context, app *AppContext, fullName s
 }
 
 func (r *Router) enqueueMerge(app *AppContext, fullName string, number int, sender string) {
-	key := fmt.Sprintf("%s#%d", fullName, number)
 	trigger := Trigger{
 		Type:        "reaction",
 		IssueNumber: number,
 		Sender:      sender,
 		Key:         fmt.Sprintf("merge-%d", time.Now().UnixNano()),
 	}
-	r.enqueueBefore(fullName, key, stageWork, func() {
+	r.enqueueIssueMerge(app, fullName, number, trigger)
+}
+
+// enqueueIssueMerge routes an approved merge through the fast merge lane. A
+// clean, green PR lands there directly instead of waiting behind an
+// implementation; anything that needs conflict resolution or CI repair is
+// handed to the work queue from the lane.
+func (r *Router) enqueueIssueMerge(app *AppContext, fullName string, number int, trigger Trigger) bool {
+	workKey := fmt.Sprintf("%s#%d", fullName, number)
+	mergeKey := mergeJobKey(fullName, number)
+	return r.enqueueBeforeBusy(fullName, mergeKey, workKey, stageMerge, func() {
 		// Move out of pr_open once the merge is actually queued: it may wait
 		// behind other work and the poller must not re-merge the same 👍 every
 		// 30 s. A duplicate dropped by the dedup leaves the phase to its owner.
-		r.clearResumed(key)
+		r.clearResumed(workKey)
 		app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
 			state.Phase = "merging"
 		})
 	}, func(jobCtx context.Context) {
+		r.runMergeLane(jobCtx, app, fullName, number, trigger)
+	})
+}
+
+// runMergeLane decides whether the approved merge can land on the fast path.
+// The fast path skips the worktree and agent entirely; a conflict, pending or
+// red CI, a stranded worktree commit or an active CI/PR job sends the issue to
+// the heavy doMerge flow on the work queue instead.
+func (r *Router) runMergeLane(ctx context.Context, app *AppContext, fullName string, number int, trigger Trigger) {
+	issue, err := app.GH.GetIssue(ctx, fullName, number)
+	if err != nil {
+		blockIssue(ctx, app, number, err)
+		return
+	}
+	if issue.State != "open" {
+		return
+	}
+	current := r.store.Issue(fullName, number)
+	if current.Phase != "merging" || current.PRNumber == 0 {
+		return
+	}
+	workKey := fmt.Sprintf("%s#%d", fullName, number)
+	if r.jobPending(workKey) || r.jobPending(workKey+"#ci") || r.jobPending(reviewFixKey(fullName, current.PRNumber)) {
+		r.enqueueHeavyMerge(app, fullName, number, trigger)
+		return
+	}
+	pr, err := app.GH.GetPR(ctx, fullName, current.PRNumber)
+	if err != nil {
+		r.enqueueHeavyMerge(app, fullName, number, trigger)
+		return
+	}
+	if pr.State != "open" {
+		if pr.Merged {
+			finishMergedIssue(ctx, app, number, current)
+		} else {
+			cancelUnmergedPR(ctx, app, issue, current)
+		}
+		return
+	}
+	if !fastMergeReady(ctx, app, current, pr) || !doFastMerge(ctx, app, trigger, issue, current) {
+		r.enqueueHeavyMerge(app, fullName, number, trigger)
+	}
+}
+
+// enqueueHeavyMerge puts the full doMerge loop back on the work queue. The
+// merge lane keeps its own key so this handoff never collides with the lane's
+// reservation, while the work key still keeps one agent per issue.
+func (r *Router) enqueueHeavyMerge(app *AppContext, fullName string, number int, trigger Trigger) {
+	key := fmt.Sprintf("%s#%d", fullName, number)
+	if r.enqueue(fullName, key, stageWork, func(jobCtx context.Context) {
 		issue, err := app.GH.GetIssue(jobCtx, fullName, number)
 		if err != nil {
 			blockIssue(jobCtx, app, number, err)
@@ -1579,7 +1697,12 @@ func (r *Router) enqueueMerge(app *AppContext, fullName string, number int, send
 		}
 		r.waitCISettle(jobCtx, fullName, number)
 		doMerge(jobCtx, app, trigger, issue, current)
-	})
+	}) {
+		return
+	}
+	// The lane key releases when this job returns; the next poll's
+	// retryBlockedCI resumes a phase=merging issue with no work job.
+	r.log.Debug("heavy merge for %s#%d not queued: another job owns the issue", fullName, number)
 }
 
 // latestStatusCommentID returns the newest comment the daemon wrote on the
@@ -1668,6 +1791,24 @@ func (r *Router) checkPRFeedback(ctx context.Context, app *AppContext) {
 	}
 }
 
+// idleReviewPrompt returns the stored review prompt a poll scan may read the
+// 👍 for, or 0 while a review-fix job owns it. The fix clears ReviewCommentID
+// in its defer before the worker drops the queue key, so the state sampled at
+// the top of the scan can still name an already consumed prompt: check the key
+// first, then re-read the prompt and confirm the key is still idle before
+// calling GitHub.
+func (r *Router) idleReviewPrompt(fullName string, number int) int64 {
+	key := reviewFixKey(fullName, number)
+	if r.jobPending(key) {
+		return 0
+	}
+	promptID := r.store.Issue(fullName, number).ReviewCommentID
+	if promptID == 0 || r.jobPending(key) {
+		return 0
+	}
+	return promptID
+}
+
 func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 	// Only tracked issues can carry a reaction target, so walk the state instead
 	// of listing every open issue. The listing itself was the daemon's biggest
@@ -1676,10 +1817,13 @@ func (r *Router) checkReactions(ctx context.Context, app *AppContext) {
 	for _, number := range app.Store.IssueNumbers(app.Repo.FullName) {
 		st := r.store.Issue(app.Repo.FullName, number)
 		// A reviewed PR is not in a task phase, and the reaction webhook is not
-		// always delivered, so check the review prompt on every scan.
-		if st.ReviewCommentID != 0 {
-			if login, ok := r.commentThumbsUp(ctx, app, st.ReviewCommentID); ok {
-				r.ackReaction(ctx, app, st.ReviewCommentID)
+		// always delivered, so check the review prompt on every scan. While the
+		// fix already owns the prompt (queued or running), do not read it again:
+		// the job clears the id when it is done, and a restart empties the maps
+		// so the same 👍 re-enqueues the fix instead of being lost.
+		if promptID := r.idleReviewPrompt(app.Repo.FullName, number); promptID != 0 {
+			if login, ok := r.commentThumbsUp(ctx, app, promptID); ok {
+				r.ackReaction(ctx, app, promptID)
 				r.log.Info("review accepted by 👍 from @%s on %s#%d (poll)", login, app.Repo.FullName, number)
 				r.enqueueReviewFix(ctx, app, app.Repo.FullName, number, login)
 				continue
@@ -1800,19 +1944,7 @@ func (r *Router) HandleTrigger(ctx context.Context, fullName string, trigger Tri
 		}
 
 		if command == "merge" && (st.Phase == "pr_open" || (st.Phase == "blocked" && st.PRNumber > 0)) {
-			r.enqueue(fullName, key, stageWork, func(jobCtx context.Context) {
-				issue, err := app.GH.GetIssue(jobCtx, fullName, trigger.IssueNumber)
-				if err != nil {
-					blockIssue(jobCtx, app, trigger.IssueNumber, err)
-					return
-				}
-				if issue.State != "open" {
-					return
-				}
-				r.waitCISettle(jobCtx, fullName, trigger.IssueNumber)
-				r.clearResumed(key)
-				doMerge(jobCtx, app, trigger, issue, st)
-			})
+			r.enqueueIssueMerge(app, fullName, trigger.IssueNumber, trigger)
 			return
 		}
 
