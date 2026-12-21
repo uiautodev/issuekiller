@@ -540,23 +540,30 @@ func (w *webServer) snapshot() webSnapshot {
 		key := fmt.Sprintf("%s#%d", item.Repo, item.Number)
 		reviewKey := key + "#review"
 		reviewActive, reviewQueued := routerState.Active[reviewKey], routerState.Queued[reviewKey]
+		// Applying a review's findings is the second half of the reviewed row:
+		// the 👍 was already given, so it is running work, not another decision.
+		fixKey := reviewFixKey(item.Repo, item.Number)
+		fixActive, fixQueued := routerState.Active[fixKey], routerState.Queued[fixKey]
 		if state.Phase == "" {
 			// A pull request tracked only for review keeps phase empty. Its
-			// ReviewPhase (or a live #review job) still makes it a task the
-			// dashboard must show; anything else without a phase is only a
-			// comment watermark and must stay hidden.
-			if state.ReviewPhase == "" && !reviewActive && !reviewQueued {
+			// ReviewPhase (or a live #review/#reviewfix job) still makes it a
+			// task the dashboard must show; anything else without a phase is
+			// only a comment watermark and must stay hidden.
+			if state.ReviewPhase == "" && !reviewActive && !reviewQueued && !fixActive && !fixQueued {
 				continue
 			}
 			reviewPhase := firstNonEmpty(state.ReviewPhase, "reviewing")
+			if fixActive || fixQueued {
+				reviewPhase = "reviewfixing"
+			}
 			task := webTask{
 				Repo:       item.Repo,
 				Kind:       "review",
 				Number:     item.Number,
 				Phase:      reviewPhase,
 				PhaseLabel: phaseLabel(reviewPhase),
-				Active:     reviewActive,
-				Queued:     reviewQueued,
+				Active:     reviewActive || fixActive,
+				Queued:     reviewQueued || fixQueued,
 				// SetReviewPhase stamps UpdatedAt when the review is queued and
 				// when it finishes; it is the review's only clock.
 				StartedAt: state.UpdatedAt,
@@ -714,6 +721,8 @@ func phaseLabel(phase string) string {
 		return "审查中"
 	case "reviewed":
 		return "已审查"
+	case "reviewfixing":
+		return "修复审查意见"
 	case "reviewfailed":
 		return "审查失败"
 	case "reviewflagged":

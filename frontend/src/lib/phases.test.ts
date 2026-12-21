@@ -31,3 +31,11 @@ test('isFinished keeps a reviewed PR on the board', () => {
 test('a reviewed PR renders as waiting, not done', () => {
 	assert.equal(phaseMeta('reviewed').cls, 'waiting');
 });
+
+// A 👍 turns the reviewed row into running work: it is neither another
+// decision for the approver nor a finished row.
+test('applying a review renders as working', () => {
+	assert.equal(phaseMeta('reviewfixing').cls, 'working');
+	assert.equal(needsMe('reviewfixing'), false);
+	assert.equal(isFinished('reviewfixing'), false);
+});
