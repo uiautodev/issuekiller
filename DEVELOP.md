@@ -390,9 +390,14 @@ Other rules:
 - 👎 is ignored; 👍 on the review prompt comment (`ReviewCommentID`) means
   “apply this review”: the daemon rebuilds the instructions from the review body
   and its inline comments (`reviewInstructions`) and runs `doModifyPR` with
-  `autoMerge` on the PR. This exists because GitHub has no reactions API for
-  review bodies, so the daemon posts a small follow-up comment that carries the
-  thumbs-up. The prompt id is cleared when consumed, so the poller does not
+  `autoMerge` on the PR. An approving review with no findings (no inline
+  comments and no fallback-findings heading in the body) has nothing to apply:
+  its summary is praise, not an edit instruction, so the 👍 skips the agent
+  and calls `mergeReviewedPR` directly. If listing the inline comments failed,
+  the review is not assumed clean and keeps the modify path. This exists
+  because GitHub has no reactions API for review bodies, so the daemon posts a
+  small follow-up comment that carries the thumbs-up. The prompt id is cleared
+  when consumed, so the poller does not
   restart the fix on every scan. The thumbs-up is the merge approval: once the
   fix is pushed and the gate passes, `mergeReviewedPR` lands the PR without a
   second confirmation (`doMergePR`), and `finishMergedPR` clears the labels and
@@ -599,11 +604,13 @@ listed in the review body instead. A malicious result adds the
 `agent:security-risk` label, stores `SecurityRisk`/`SecurityReasons`, sets
 `reviewflagged`, posts a separate alert and skips the “Review 已提交” 👍 prompt.
 Anything else posts that prompt and stores its id plus the review id in the
-PR's `IssueState`, so a 👍 applies the findings through `doModifyPR`; a clean
-re-review clears the old risk and label. On success it also records the
-reviewed head in `ReviewedSHA`, which is what deduplicates the automatic
-reviews. Nothing is ever pushed by the review itself and the worktree is
-removed afterwards, along with the one-off review session.
+PR's `IssueState`, so a 👍 applies the findings through `doModifyPR`; when the
+review approved with no findings at all, the 👍 goes straight to
+`mergeReviewedPR` without running the agent (a failed inline-comment fetch
+keeps the modify path). A clean re-review clears the old risk and label. On
+success it also records the reviewed head in `ReviewedSHA`, which is what
+deduplicates the automatic reviews. Nothing is ever pushed by the review itself
+and the worktree is removed afterwards, along with the one-off review session.
 
 **Merge PR** (`doMergePR`) — lands a PR the daemon does not own: fetch the head
 into a branch worktree, resolve conflicts with `conflict_fix.md` (merge the base,
@@ -1276,7 +1283,8 @@ keeps tests quiet. Notable coverage:
 | `git_test.go` | push to a differently named remote ref, git environment follows token rotation, git-first 401 rotates and retries once (including the initial clone), non-auth failures do not, worktree branch sync fast-forwards or reports divergence |
 | `conflict_test.go` | conflict detection, merge-API error classification, `conflictedFiles` on a real repo |
 | `cirepair_test.go` | worktree-ahead detection used to publish a stranded repair commit, including fetch and merge-base failures instead of “not ahead” |
-| `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout or stall kill (with the interrupted note), clearing the stale file before a run, inline filtering, fallback body, review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
+| `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout or stall kill (with the interrupted note), clearing the stale file before a run, inline filtering, fallback body, clean-approval detection for direct merge (approve without findings vs inline/fallback findings and a failed comment listing), review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |
+| `review_merge_test.go` | the review 👍's modify/merge wiring, a clean approving review entering the merge path instead of the modify agent, and the finish-modify / merged-PR label cleanup |
 | `security_test.go` | the deterministic diff scan (credential/state reads, `curl \| sh`, install hooks, workflow permissions, prompt files, deleted `AGENTS.md`), no false positive on a routine refactor or documentation/prose, model/scan severity merge, the static review, the banner in the review body, and the refusal of a flagged PR in `enqueueReviewFix`, `mergeReviewedPR` and `doMergePR` |
 | `modifypr_test.go` | which PR heads can be pushed (same repo, fork with allow-edits-by-maintainers) |
 | `comment_edit_test.go` | edited comments are reprocessed, plain repeats stay deduped |

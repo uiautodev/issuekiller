@@ -758,9 +758,24 @@ func (r *Router) enqueueReviewFix(ctx context.Context, app *AppContext, fullName
 			return
 		}
 		st := r.store.Issue(fullName, number)
-		instructions, err := reviewInstructions(jobCtx, app, pr, st.ReviewID)
+		instructions, directMerge, err := reviewInstructions(jobCtx, app, pr, st.ReviewID)
 		if err != nil {
 			app.Log.Warn("apply review %s#%d: %v", fullName, number, err)
+			return
+		}
+		trigger := Trigger{
+			Type:        "reaction",
+			IssueNumber: number,
+			Sender:      login,
+			Key:         fmt.Sprintf("review-%d", time.Now().UnixNano()),
+		}
+		// An approving review with no findings has nothing for an agent to
+		// change: the 👍 accepts the PR itself, so land it through the merge
+		// gate instead of running a modify agent that would post "No changes"
+		// and park the PR before `mergeReviewedPR` could run.
+		if directMerge {
+			app.Log.Info("review approved %s#%d with no findings; merging on 👍", fullName, number)
+			mergeReviewedPR(jobCtx, app, trigger, number)
 			return
 		}
 		if strings.TrimSpace(instructions) == "" {
@@ -770,12 +785,7 @@ func (r *Router) enqueueReviewFix(ctx context.Context, app *AppContext, fullName
 		}
 		// The thumbs-up approved the review, so a successful fix merges on its
 		// own: doModifyPR pushes, re-runs the checks and lands the PR.
-		doModifyPR(jobCtx, app, Trigger{
-			Type:        "reaction",
-			IssueNumber: number,
-			Sender:      login,
-			Key:         fmt.Sprintf("review-%d", time.Now().UnixNano()),
-		}, pr, instructions, true)
+		doModifyPR(jobCtx, app, trigger, pr, instructions, true)
 	})
 }
 

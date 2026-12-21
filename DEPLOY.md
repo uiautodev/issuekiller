@@ -307,8 +307,10 @@ A watched repository reviews pull requests it did not open itself: when a PR
 is opened, reopened, pushed to (synchronize) or marked ready for review, the
 daemon reviews the new head exactly like `@agent review` — same plan-queue
 slot, same review comment, same 👍-to-apply prompt — and the PR author gets an
-👀 reaction while it runs. Draft PRs, the bot's own PRs and a head that was
-already reviewed are skipped; a failed review of one head is not retried
+👀 reaction while it runs. When that review approves the PR with no findings,
+the 👍 skips the modify agent and goes straight to the check-and-merge gate.
+Draft PRs, the bot's own PRs and a head that was already reviewed are skipped;
+a failed review of one head is not retried
 automatically (a new push or the manual `@agent review` command is the
 retry). Disabling costs nothing extra: a repo with `autoReview: false` never
 fetches the pull request itself, and the webhook `pull_request` event is

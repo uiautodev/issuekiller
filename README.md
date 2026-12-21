@@ -238,7 +238,7 @@ Open an issue that mentions the bot (or assign it to the bot). Then:
 | `@agent cancel`, `@agent stop`, `@agent 停止` | abort the current task |
 | 👍 on the plan comment | same as `@agent lgtm` |
 | 👍 on the PR-announcement comment | same as `@agent 合并` |
-| 👍 on the bot's “Review 已提交” comment | apply the findings, run the checks and merge the PR once they pass (a tracked issue that opened that PR is marked done) |
+| 👍 on the bot's “Review 已提交” comment | apply any findings, run the checks and merge the PR once they pass; a review that approved with nothing to change skips the fix and goes straight to the same check-and-merge gate (a tracked issue that opened that PR is marked done) |
 | 👍 on the bot's “Something went wrong” / blocked comment | retry the blocked task (same as `@agent continue`) |
 
 A new pull request in a watched repo is reviewed **automatically** (on by
@@ -247,9 +247,11 @@ drafts and the bot's own PRs are left alone. Requesting the bot as a reviewer
 with GitHub's “Request a review” (by an approver) runs the same review on the
 current head, even one that was already reviewed.
 When the review findings are accepted with 👍, the bot fixes the PR, reruns the
-checks and merges it in one go; the PR carries `agent:awaiting-approval` while
-it waits for that 👍 and `agent:working` while it runs, so the labels show the
-state on the PR itself. A repo that only wants the manual
+checks and merges it in one go; if the review already approved the PR with
+nothing to change, the 👍 skips the fix and runs the checks and merge directly.
+The PR carries `agent:awaiting-approval` while it waits for that 👍 and
+`agent:working` while it runs, so the labels show the state on the PR itself. A
+repo that only wants the manual
 command sets `"autoReview": false`; a failed review is retried by a new push or
 `@agent review`, not by the poller. Reviews appear on the dashboard as their own
 tasks (reviewing / reviewed / failed) with the PR title and link, next to the
