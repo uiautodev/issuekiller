@@ -1174,11 +1174,14 @@ func reviewInstructions(ctx context.Context, app *AppContext, pr PullRequest, re
 	return out.String(), false, nil
 }
 
-// postedReviewVerdict reads the verdict badge renderReviewBody wrote. A zero
-// verdict means the body was not rendered by this daemon.
+// postedReviewVerdict reads the verdict badge renderReviewBody wrote. It scans
+// from the end because the authoritative badge is appended after the model's
+// free-form summary, which may itself quote or echo a **Verdict:** line. A
+// zero verdict means the body was not rendered by this daemon.
 func postedReviewVerdict(body string) string {
-	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(line)
+	lines := strings.Split(body, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
 		if !strings.HasPrefix(line, "**Verdict:**") {
 			continue
 		}
