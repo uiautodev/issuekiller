@@ -691,13 +691,8 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	// guard, but the reaction webhook is not always paired with a poll before
 	// it acts.
 	if st.NetworkRetryStage == "" && statusID != 0 && statusID == commentID {
-		if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
-			r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
-			return
-		}
-		login, ok := r.commentThumbsUp(ctx, app, commentID)
+		login, ok := r.reactionApprover(ctx, app, fullName, number, commentID, reactor)
 		if !ok {
-			r.log.Debug("👍 from @%s not on comment %d yet", reactor, commentID)
 			return
 		}
 		r.ackReaction(ctx, app, commentID)
@@ -709,13 +704,8 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 		return
 	}
 	if st.ReviewCommentID != 0 && st.ReviewCommentID == commentID {
-		if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
-			r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
-			return
-		}
-		login, ok := r.commentThumbsUp(ctx, app, commentID)
+		login, ok := r.reactionApprover(ctx, app, fullName, number, commentID, reactor)
 		if !ok {
-			r.log.Debug("👍 from @%s not on comment %d yet", reactor, commentID)
 			return
 		}
 		r.ackReaction(ctx, app, commentID)
@@ -727,13 +717,8 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 		r.log.Debug("ignore 👍 on %s#%d comment %d (phase=%s)", fullName, number, commentID, firstNonEmpty(st.Phase, "none"))
 		return
 	}
-	if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
-		r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
-		return
-	}
-	login, ok := r.commentThumbsUp(ctx, app, commentID)
+	login, ok := r.reactionApprover(ctx, app, fullName, number, commentID, reactor)
 	if !ok {
-		r.log.Debug("👍 from @%s not on comment %d yet", reactor, commentID)
 		return
 	}
 	switch {
@@ -748,6 +733,22 @@ func (r *Router) HandleReaction(ctx context.Context, fullName string, number int
 	default:
 		r.log.Debug("ignore 👍 on %s#%d comment %d (phase=%s)", fullName, number, commentID, firstNonEmpty(st.Phase, "none"))
 	}
+}
+
+// reactionApprover checks that the 👍 author may approve (an approver or the
+// bot itself) and that the reaction sits on commentID, logging the reason when
+// it does not.
+func (r *Router) reactionApprover(ctx context.Context, app *AppContext, fullName string, number int, commentID int64, reactor string) (string, bool) {
+	if !isApproverLogin(reactor, app.Repo.Approvers) && !strings.EqualFold(reactor, r.agentLogin) {
+		r.log.Debug("ignore 👍 from non-approver @%s on %s#%d", reactor, fullName, number)
+		return "", false
+	}
+	login, ok := r.commentThumbsUp(ctx, app, commentID)
+	if !ok {
+		r.log.Debug("👍 from @%s not on comment %d yet", reactor, commentID)
+		return "", false
+	}
+	return login, true
 }
 
 // reviewFixKey names the job that applies a review's findings to its pull
@@ -1477,6 +1478,28 @@ func buildReason(mode, triageReason string) string {
 	return fmt.Sprintf("mode=%s, %s", mode, triageReason)
 }
 
+// implementJob returns the work-queue job that re-reads the issue and runs
+// doImplement. wantPhase is the phase the row must still have when the job
+// starts, so a cancel or a superseding transition between queueing and running
+// does not launch an agent.
+func (r *Router) implementJob(app *AppContext, fullName string, number int, trigger Trigger, wantPhase string) func(context.Context) {
+	return func(jobCtx context.Context) {
+		issue, err := app.GH.GetIssue(jobCtx, fullName, number)
+		if err != nil {
+			blockIssue(jobCtx, app, number, err)
+			return
+		}
+		if issue.State != "open" {
+			return
+		}
+		current := r.store.Issue(fullName, number)
+		if current.Phase != wantPhase {
+			return
+		}
+		doImplement(jobCtx, app, trigger, issue, current)
+	}
+}
+
 // startBuild queues an issue straight to the work pool, skipping the plan and
 // its approval comment. The phase moves before the job waits for a worker so a
 // poller cannot start a second first stage in the meantime.
@@ -1490,21 +1513,7 @@ func (r *Router) startBuild(ctx context.Context, app *AppContext, fullName strin
 	})
 	app.GH.SetAgentState(ctx, fullName, number, workingLabel)
 	key := fmt.Sprintf("%s#%d", fullName, number)
-	r.enqueue(fullName, key+"#build", stageWork, func(jobCtx context.Context) {
-		issue, err := app.GH.GetIssue(jobCtx, fullName, number)
-		if err != nil {
-			blockIssue(jobCtx, app, number, err)
-			return
-		}
-		if issue.State != "open" {
-			return
-		}
-		current := r.store.Issue(fullName, number)
-		if current.Phase != "implementing" {
-			return
-		}
-		doImplement(jobCtx, app, trigger, issue, current)
-	})
+	r.enqueue(fullName, key+"#build", stageWork, r.implementJob(app, fullName, number, trigger, "implementing"))
 }
 
 // requestCancel stops the issue's job (if any) and cleans up once it is gone.
@@ -1548,21 +1557,7 @@ func (r *Router) WebApprove(repo string, number int) error {
 	case "blocked":
 		key := fmt.Sprintf("%s#%d", repo, number)
 		trigger := Trigger{Type: "web", IssueNumber: number, Sender: "web"}
-		r.enqueue(repo, key, stageWork, func(jobCtx context.Context) {
-			issue, err := app.GH.GetIssue(jobCtx, repo, number)
-			if err != nil {
-				blockIssue(jobCtx, app, number, err)
-				return
-			}
-			if issue.State != "open" {
-				return
-			}
-			current := r.store.Issue(repo, number)
-			if current.Phase != "blocked" {
-				return
-			}
-			doImplement(jobCtx, app, trigger, issue, current)
-		})
+		r.enqueue(repo, key, stageWork, r.implementJob(app, repo, number, trigger, "blocked"))
 		return nil
 	}
 	return fmt.Errorf("issue #%d is %s, not waiting for an approval", number, firstNonEmpty(st.Phase, "new"))
@@ -1600,21 +1595,7 @@ func (r *Router) enqueueApprove(ctx context.Context, app *AppContext, fullName s
 		app.Store.UpdateIssue(fullName, number, func(state *IssueState) {
 			state.Phase = "implementing"
 		})
-	}, func(jobCtx context.Context) {
-		issue, err := app.GH.GetIssue(jobCtx, fullName, number)
-		if err != nil {
-			blockIssue(jobCtx, app, number, err)
-			return
-		}
-		if issue.State != "open" {
-			return
-		}
-		current := r.store.Issue(fullName, number)
-		if current.Phase != "implementing" {
-			return
-		}
-		doImplement(jobCtx, app, trigger, issue, current)
-	})
+	}, r.implementJob(app, fullName, number, trigger, "implementing"))
 }
 
 func (r *Router) enqueueMerge(app *AppContext, fullName string, number int, sender string) {

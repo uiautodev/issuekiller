@@ -325,16 +325,7 @@ func webContentType(name string) string {
 // only, but browsers can still be tricked into cross-origin POSTs, so require
 // a JSON content type and a loopback Origin.
 func (w *webServer) handleAction(rw http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		writeWebJSON(rw, http.StatusMethodNotAllowed, false, "POST required")
-		return
-	}
-	if !strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
-		writeWebJSON(rw, http.StatusUnsupportedMediaType, false, "application/json required")
-		return
-	}
-	if !w.loopbackOrigin(req) {
-		writeWebJSON(rw, http.StatusForbidden, false, "forbidden origin")
+	if !w.requireJSONPost(rw, req, 4096) {
 		return
 	}
 	var body struct {
@@ -342,7 +333,7 @@ func (w *webServer) handleAction(rw http.ResponseWriter, req *http.Request) {
 		Number int    `json:"number"`
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		writeWebJSON(rw, http.StatusBadRequest, false, "bad request")
 		return
 	}
@@ -378,22 +369,13 @@ func (w *webServer) handleAction(rw http.ResponseWriter, req *http.Request) {
 // same JSON + loopback Origin checks as /api/action apply: a hostile page must
 // not be able to spray windows at the user.
 func (w *webServer) handleOpenURL(rw http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		writeWebJSON(rw, http.StatusMethodNotAllowed, false, "POST required")
-		return
-	}
-	if !strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
-		writeWebJSON(rw, http.StatusUnsupportedMediaType, false, "application/json required")
-		return
-	}
-	if !w.loopbackOrigin(req) {
-		writeWebJSON(rw, http.StatusForbidden, false, "forbidden origin")
+	if !w.requireJSONPost(rw, req, 4096) {
 		return
 	}
 	var body struct {
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(rw, req.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		writeWebJSON(rw, http.StatusBadRequest, false, "bad request")
 		return
 	}

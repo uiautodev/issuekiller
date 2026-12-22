@@ -347,6 +347,134 @@ func TestGitAuthFailedMarkers(t *testing.T) {
 	}
 }
 
+func TestPushRejectedBehindRemote(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stderr string
+		want   bool
+	}{
+		{
+			name: "fetch first",
+			stderr: "To https://github.com/owner/repo.git\n" +
+				" ! [rejected]        pr-31-brpkga -> feature (fetch first)\n" +
+				"error: failed to push some refs\n",
+			want: true,
+		},
+		{
+			name:   "non-fast-forward",
+			stderr: " ! [rejected]        feature -> feature (non-fast-forward)\n",
+			want:   true,
+		},
+		{
+			name:   "protected branch",
+			stderr: " ! [remote rejected] feature -> feature (protected branch hook declined)\n",
+			want:   false,
+		},
+		{
+			name:   "auth failure",
+			stderr: "fatal: Authentication failed for 'https://github.com/owner/repo.git/'\n",
+			want:   false,
+		},
+	} {
+		if got := pushRejectedBehindRemote(CmdResult{Code: 1, Stderr: tc.stderr}); got != tc.want {
+			t.Errorf("%s: pushRejectedBehindRemote = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// When another writer (for example a review fix or the PR author) moved the
+// branch, the push is rejected as non-fast-forward: merge the remote head and
+// retry instead of failing the stage. A real conflict is aborted and reported.
+func TestPushBranchToMergesRemoteWhenRejected(t *testing.T) {
+	ctx := context.Background()
+	env := append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	envFunc := func() ([]string, string) { return env, "" }
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	other := filepath.Join(root, "other")
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		if _, err := gitWorktree(ctx, dir, env, 30*time.Second, false, args...); err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+	}
+	writeFile := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGit(root, "init", "-q", "--bare", remote)
+	mustGit(root, "init", "-q", "-b", "feature", work)
+	writeFile(work, "a.txt", "one\n")
+	mustGit(work, "add", "a.txt")
+	mustGit(work, "commit", "-q", "-m", "one")
+	if err := pushBranchTo(ctx, work, remote, envFunc, nil, "feature", "feature"); err != nil {
+		t.Fatalf("seed remote branch: %v", err)
+	}
+
+	mustGit(root, "clone", "-q", remote, other)
+	mustGit(other, "checkout", "-q", "feature")
+	writeFile(other, "b.txt", "remote\n")
+	mustGit(other, "add", "b.txt")
+	mustGit(other, "commit", "-q", "-m", "remote")
+	mustGit(other, "push", "-q", "origin", "feature")
+
+	writeFile(work, "c.txt", "local\n")
+	mustGit(work, "add", "c.txt")
+	mustGit(work, "commit", "-q", "-m", "local")
+	localBefore := gitOutput(ctx, work, env, time.Minute, "rev-parse", "HEAD")
+
+	if err := pushBranchTo(ctx, work, remote, envFunc, nil, "feature", "feature"); err != nil {
+		t.Fatalf("push with rejected non-fast-forward: %v", err)
+	}
+	remoteHead := gitOutput(ctx, remote, env, time.Minute, "rev-parse", "--verify", "refs/heads/feature")
+	localHead := gitOutput(ctx, work, env, time.Minute, "rev-parse", "HEAD")
+	if localHead != remoteHead {
+		t.Fatalf("remote feature = %s, want local merged head %s", remoteHead, localHead)
+	}
+	if localHead == localBefore {
+		t.Fatal("push should have created a merge commit, not pushed the old head")
+	}
+	if parents := strings.Fields(gitOutput(ctx, work, env, time.Minute, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 3 {
+		t.Fatalf("HEAD parents = %v, want a two-parent merge commit", parents)
+	}
+	for _, name := range []string{"b.txt", "c.txt"} {
+		if _, err := os.Stat(filepath.Join(work, name)); err != nil {
+			t.Fatalf("merged worktree is missing %s: %v", name, err)
+		}
+	}
+
+	// The same file changed on both sides: the merge conflicts, so the retry
+	// must fail, leave the remote untouched, and abort the merge cleanly.
+	mustGit(other, "pull", "-q", "--ff-only")
+	writeFile(other, "b.txt", "remote changed\n")
+	mustGit(other, "add", "b.txt")
+	mustGit(other, "commit", "-q", "-m", "remote conflict")
+	mustGit(other, "push", "-q", "origin", "feature")
+	remoteBeforeConflict := gitOutput(ctx, other, env, time.Minute, "rev-parse", "HEAD")
+	writeFile(work, "b.txt", "local changed\n")
+	mustGit(work, "add", "b.txt")
+	mustGit(work, "commit", "-q", "-m", "local conflict")
+
+	if err := pushBranchTo(ctx, work, remote, envFunc, nil, "feature", "feature"); err == nil {
+		t.Fatal("a conflicting remote change must fail the push")
+	}
+	if got := gitOutput(ctx, remote, env, time.Minute, "rev-parse", "--verify", "refs/heads/feature"); got != remoteBeforeConflict {
+		t.Fatalf("remote feature = %s after failed conflict push, want %s", got, remoteBeforeConflict)
+	}
+	if status := gitStatus(ctx, work, env); status != "" {
+		t.Fatalf("conflicting merge left the worktree dirty: %s", status)
+	}
+	if mergeHead := gitOutput(ctx, work, env, time.Minute, "rev-parse", "--verify", "-q", "MERGE_HEAD"); mergeHead != "" {
+		t.Fatalf("conflicting merge was not aborted: MERGE_HEAD=%s", mergeHead)
+	}
+}
+
 // The review flow can push to a PR branch between two issue revisions; the
 // revision must build on that head instead of failing its own push.
 func TestSyncWorktreeBranchFastForwardsOrReportsDivergence(t *testing.T) {

@@ -162,7 +162,10 @@ dependencies.
 | `process_unix.go`, `process_windows.go` | the platform layer: liveness, terminate/process tree, detach, shell, `exec` |
 | `config.go` | config parsing, normalization, per-repo defaults |
 | `router.go` | event handling, commands, state machine, job scheduler (`plan`/`work`/`ci` queues), startup scan |
-| `actions.go` | the stages: plan, implement, revise, CI settle, merge, and their helpers |
+| `actions.go` | the issue stages: plan, implement, revise, and their shared helpers |
+| `review.go` | PR review flow, self-review rounds, PR modify and PR merge (`doModifyPR`, `doMergePR`) |
+| `ci.go` | CI gate and repair, check-run evaluation, conflict resolution |
+| `merge.go` | merge paths (fast/heavy), finish/cancel/close and `blockIssue` |
 | `retry.go` | network-failure classification, the resume-after-outage backoff and which stage may be retried |
 | `security.go` | deterministic diff scan for malicious PRs: risk levels, pattern/path rules, merging the agent's `security` verdict, refusal comments |
 | `checks.go` | `checks.json` detection/loading/execution and the summary line |
@@ -526,7 +529,7 @@ timestamp untouched, and the loop retries after `releaseRetry` (15 minutes)
 instead of spinning. Publishing never enqueues a job and never touches an issue
 worktree.
 
-## 8. Stages (`actions.go`)
+## 8. Stages (`actions.go`, `review.go`, `merge.go`)
 
 Each stage gets `jobCtx` from the scheduler and writes `RunDir` artifacts under
 `runs/<repo>/issue-<n>/`.
@@ -706,7 +709,7 @@ and CI repair rounds can add a newer id after `doMerge` took its snapshot. The
 cancel paths (`doCancel`, `cancelUnmergedPR`, `doCloseIssue`) do the same
 cleanup and move to `cancelled`.
 
-## 9. CI gate and repair (`actions.go`)
+## 9. CI gate and repair (`ci.go`)
 
 `waitForChecks` returns a `ciVerdict`:
 
@@ -849,6 +852,16 @@ fallback; both funnel into `Router.Handle*`.
   PR branch in the meantime. Only these branches are written by the daemon, so
   a fast-forward is enough; a diverged history is reported as a blocked error
   instead of being rebased or force-pushed.
+- `pushBranchTo` (and `pushBranch`, which goes through it) treats a
+  non-fast-forward rejection (`[rejected]` with `fetch first` or
+  `non-fast-forward`) as “the remote moved”: it fetches the remote branch head,
+  merges it into the local branch with a merge commit, and retries the push (up
+  to two merges) instead of failing the stage. Other push failures — protected
+  branches, auth errors — are returned unchanged. A merge conflict aborts the
+  merge and returns the failure, leaving the worktree clean and the remote
+  untouched; it never force-pushes. Callers that report the pushed SHA
+  (`ciGateWithRepairs`' stranded commit, `ciRepairRound`) recompute HEAD after
+  the push because the merge can add a commit.
 
 ## 13. Coding agents (`runner.go`)
 
@@ -1319,7 +1332,7 @@ keeps tests quiet. Notable coverage:
 | file | covers |
 | --- | --- |
 | `waitforchecks_test.go` | verdict, fail-fast, stuck, required checks, base flags, approval, log report |
-| `git_test.go` | push to a differently named remote ref, git environment follows token rotation, git-first 401 rotates and retries once (including the initial clone), non-auth failures do not, worktree branch sync fast-forwards or reports divergence |
+| `git_test.go` | push to a differently named remote ref, non-fast-forward rejection classification, pushing behind a moved remote merges and retries (two-parent merge commit, both files present) while a conflict aborts cleanly without touching the remote, git environment follows token rotation, git-first 401 rotates and retries once (including the initial clone), non-auth failures do not, worktree branch sync fast-forwards or reports divergence |
 | `conflict_test.go` | conflict detection, merge-API error classification, `conflictedFiles` on a real repo |
 | `cirepair_test.go` | worktree-ahead detection used to publish a stranded repair commit, including fetch and merge-base failures instead of “not ahead” |
 | `review_test.go` | review command parsing, `review.json` loading, adopting a finished `review.json` after a timeout or stall kill (with the interrupted note), clearing the stale file before a run, inline filtering, fallback body, clean-approval detection for direct merge (approve without findings vs inline/fallback findings and a failed comment listing), review API payload, the auto-review gate (draft/self/same head/opted-out repo), the requested-review bypass of that gate, the `pull_request` and `review_requested` webhook deliveries |

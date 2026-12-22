@@ -977,7 +977,13 @@ func (r *piRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, e
 		opts.StallTimeout = runnerStallTimeout // pi streams JSON events; silence means a stuck tool call
 	}
 	acc := &piJSONAccumulator{sessionID: sessionID}
-	proc, runErr := runProcess(ctx, binary, piArgs(opts, sessionID), opts, acc.feed)
+	return runJSONStreamRunner(ctx, binary, piArgs(opts, sessionID), opts, "pi", acc)
+}
+
+// runJSONStreamRunner runs a pi/omp JSON-mode process and turns its stream
+// accumulator into the RunnerResult/error pair both runners return.
+func runJSONStreamRunner(ctx context.Context, binary string, args []string, opts RunnerOptions, name string, acc *piJSONAccumulator) (RunnerResult, error) {
+	proc, runErr := runProcess(ctx, binary, args, opts, acc.feed)
 	result := RunnerResult{
 		SessionID: acc.sessionID,
 		Text:      acc.text(),
@@ -989,7 +995,7 @@ func (r *piRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, e
 	if runErr != nil {
 		return result, withAgentError(runErr, result.ErrText)
 	}
-	if err := piStreamError("pi", acc, result); err != nil {
+	if err := piStreamError(name, acc, result); err != nil {
 		return result, err
 	}
 	return result, nil
@@ -1024,22 +1030,7 @@ func (r *ompRunner) Run(ctx context.Context, opts RunnerOptions) (RunnerResult, 
 		opts.StallTimeout = runnerStallTimeout // omp streams JSON events; silence means a stuck tool call
 	}
 	acc := &piJSONAccumulator{sessionID: opts.SessionID}
-	proc, runErr := runProcess(ctx, binary, ompArgs(opts), opts, acc.feed)
-	result := RunnerResult{
-		SessionID: acc.sessionID,
-		Text:      acc.text(),
-		Code:      proc.Code,
-		TimedOut:  proc.TimedOut,
-		Stderr:    tailString(proc.Stderr, 50),
-		ErrText:   acc.errText,
-	}
-	if runErr != nil {
-		return result, withAgentError(runErr, result.ErrText)
-	}
-	if err := piStreamError("omp", acc, result); err != nil {
-		return result, err
-	}
-	return result, nil
+	return runJSONStreamRunner(ctx, binary, ompArgs(opts), opts, "omp", acc)
 }
 
 // piStreamError turns the terminal state of a pi/omp stream into the error the

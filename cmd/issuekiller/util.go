@@ -117,13 +117,6 @@ func nowISO() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
 
-func isoPtr(t time.Time) *time.Time {
-	if t.IsZero() {
-		return nil
-	}
-	return &t
-}
-
 func atomicWriteFile(file string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return err

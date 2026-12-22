@@ -406,11 +406,3 @@ func loginDeviceFlowInteractive(ctx context.Context, proxy *Proxy, out io.Writer
 		return record, nil
 	}
 }
-
-func tokenLoginStatus() (tokenRecord, bool) {
-	record, err := loadTokenRecord()
-	if err != nil || record.AccessToken == "" {
-		return tokenRecord{}, false
-	}
-	return record, true
-}

@@ -403,10 +403,59 @@ func syncWorktreeBranch(ctx context.Context, dir, remoteURL string, env func() (
 
 // pushBranchTo pushes a local branch to an explicit remote ref. The remote may
 // be another repository: a pull request head that lives in a fork the author
-// opened for maintainers, where local and remote branch names differ.
+// opened for maintainers, where local and remote branch names differ. When the
+// remote branch moved ahead (a non-fast-forward rejection), the remote head is
+// merged into the local branch and the push retried; a conflicting merge is
+// aborted and reported so the worktree is left clean.
 func pushBranchTo(ctx context.Context, dir, remoteURL string, env func() ([]string, string), rotate func(context.Context, string) bool, localBranch, remoteBranch string) error {
-	_, err := gitWithAuthRetry(ctx, dir, env, rotate, 10*time.Minute, false, "push", remoteURL, localBranch+":"+remoteBranch)
-	return err
+	const maxMergeAttempts = 2
+	refspec := localBranch + ":" + remoteBranch
+	for attempt := 0; ; attempt++ {
+		result, err := gitWithAuthRetry(ctx, dir, env, rotate, 10*time.Minute, false, "push", remoteURL, refspec)
+		if err == nil {
+			return nil
+		}
+		if !pushRejectedBehindRemote(result) || attempt >= maxMergeAttempts {
+			return err
+		}
+		if mergeErr := mergeRemoteBranchForPush(ctx, dir, remoteURL, env, rotate, remoteBranch); mergeErr != nil {
+			return fmt.Errorf("%w; auto-merge %s before retrying push: %v", err, remoteBranch, mergeErr)
+		}
+	}
+}
+
+// pushRejectedBehindRemote reports whether git refused a push because the
+// remote branch has commits the local branch does not. Protected-branch and
+// hook rejections carry "[remote rejected]" and must not trigger a merge.
+func pushRejectedBehindRemote(result CmdResult) bool {
+	if !strings.Contains(result.Stderr, "[rejected]") {
+		return false
+	}
+	return strings.Contains(result.Stderr, "(fetch first)") || strings.Contains(result.Stderr, "(non-fast-forward)")
+}
+
+// mergeRemoteBranchForPush fetches remoteBranch from remoteURL and merges it
+// into the worktree's current branch. A merge that conflicts is aborted so the
+// caller's worktree stays clean and the conflict is surfaced as an error.
+func mergeRemoteBranchForPush(ctx context.Context, dir, remoteURL string, env func() ([]string, string), rotate func(context.Context, string) bool, remoteBranch string) error {
+	result, err := gitWithAuthRetry(ctx, dir, env, rotate, 5*time.Minute, true, "fetch", remoteURL, "+refs/heads/"+remoteBranch)
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", remoteBranch, err)
+	}
+	if result.Code != 0 {
+		return fmt.Errorf("fetch %s: git exited %d: %s", remoteBranch, result.Code, tailString(result.Stderr, 10))
+	}
+	currentEnv, _ := env()
+	merge, err := gitWorktree(ctx, dir, currentEnv, 2*time.Minute, true,
+		"merge", "--no-edit", "-m", fmt.Sprintf("Merge remote-tracking branch '%s'", remoteBranch), "FETCH_HEAD")
+	if err != nil {
+		return fmt.Errorf("merge %s: %w", remoteBranch, err)
+	}
+	if merge.Code != 0 {
+		_, _ = gitWorktree(ctx, dir, currentEnv, time.Minute, true, "merge", "--abort")
+		return fmt.Errorf("merge %s: %s", remoteBranch, tailString(firstNonEmpty(merge.Stderr, merge.Stdout), 10))
+	}
+	return nil
 }
 
 func deleteLocalBranch(ctx context.Context, local *LocalRepo, branch string) {

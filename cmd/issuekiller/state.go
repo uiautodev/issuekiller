@@ -205,14 +205,15 @@ func (s *Store) Issue(fullName string, number int) IssueState {
 	return IssueState{}
 }
 
-func (s *Store) UpdateIssue(fullName string, number int, fn func(*IssueState)) IssueState {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// updateIssueLocked runs fn on the row for number, creating it with
+// initialPhase when the store has not seen it yet, then bumps UpdatedAt and
+// persists. Callers must hold s.mu.
+func (s *Store) updateIssueLocked(fullName string, number int, initialPhase string, fn func(*IssueState)) IssueState {
 	repo := s.repoLocked(fullName)
 	key := itoa(number)
 	issue := repo.Issues[key]
 	if issue == nil {
-		issue = &IssueState{Phase: "new", CreatedAt: nowISO()}
+		issue = &IssueState{Phase: initialPhase, CreatedAt: nowISO()}
 		repo.Issues[key] = issue
 	}
 	fn(issue)
@@ -221,21 +222,20 @@ func (s *Store) UpdateIssue(fullName string, number int, fn func(*IssueState)) I
 	return *issue
 }
 
+func (s *Store) UpdateIssue(fullName string, number int, fn func(*IssueState)) IssueState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateIssueLocked(fullName, number, "new", fn)
+}
+
 // SetPRMeta stores the title and body of a pull request without putting it into
 // the task phase machine; the scaffolding language is detected from it.
 func (s *Store) SetPRMeta(fullName string, number int, meta *IssueMeta) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	repo := s.repoLocked(fullName)
-	key := itoa(number)
-	issue := repo.Issues[key]
-	if issue == nil {
-		issue = &IssueState{Phase: "", CreatedAt: nowISO()}
-		repo.Issues[key] = issue
-	}
-	issue.Issue = meta
-	issue.UpdatedAt = nowISO()
-	_ = s.SaveLocked()
+	s.updateIssueLocked(fullName, number, "", func(issue *IssueState) {
+		issue.Issue = meta
+	})
 }
 
 // SetReviewedSHA records the pull request head a review covers. Like SetPRMeta
@@ -243,16 +243,9 @@ func (s *Store) SetPRMeta(fullName string, number int, meta *IssueMeta) {
 func (s *Store) SetReviewedSHA(fullName string, number int, sha string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	repo := s.repoLocked(fullName)
-	key := itoa(number)
-	issue := repo.Issues[key]
-	if issue == nil {
-		issue = &IssueState{Phase: "", CreatedAt: nowISO()}
-		repo.Issues[key] = issue
-	}
-	issue.ReviewedSHA = sha
-	issue.UpdatedAt = nowISO()
-	_ = s.SaveLocked()
+	s.updateIssueLocked(fullName, number, "", func(issue *IssueState) {
+		issue.ReviewedSHA = sha
+	})
 }
 
 // SetReviewPhase records where a pull request's review stands without touching
@@ -261,16 +254,9 @@ func (s *Store) SetReviewedSHA(fullName string, number int, sha string) {
 func (s *Store) SetReviewPhase(fullName string, number int, phase string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	repo := s.repoLocked(fullName)
-	key := itoa(number)
-	issue := repo.Issues[key]
-	if issue == nil {
-		issue = &IssueState{Phase: "", CreatedAt: nowISO()}
-		repo.Issues[key] = issue
-	}
-	issue.ReviewPhase = phase
-	issue.UpdatedAt = nowISO()
-	_ = s.SaveLocked()
+	s.updateIssueLocked(fullName, number, "", func(issue *IssueState) {
+		issue.ReviewPhase = phase
+	})
 }
 
 // SetSecurityRisk records the review's risk assessment without touching Phase,
@@ -278,17 +264,10 @@ func (s *Store) SetReviewPhase(fullName string, number int, phase string) {
 func (s *Store) SetSecurityRisk(fullName string, number int, risk string, reasons []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	repo := s.repoLocked(fullName)
-	key := itoa(number)
-	issue := repo.Issues[key]
-	if issue == nil {
-		issue = &IssueState{Phase: "", CreatedAt: nowISO()}
-		repo.Issues[key] = issue
-	}
-	issue.SecurityRisk = risk
-	issue.SecurityReasons = reasons
-	issue.UpdatedAt = nowISO()
-	_ = s.SaveLocked()
+	s.updateIssueLocked(fullName, number, "", func(issue *IssueState) {
+		issue.SecurityRisk = risk
+		issue.SecurityReasons = reasons
+	})
 }
 
 func (s *Store) IsCommentProcessed(fullName string, number int, commentID int64) bool {
