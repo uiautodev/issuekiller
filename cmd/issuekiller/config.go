@@ -50,6 +50,12 @@ const defaultReviewTimeout = 30 * time.Minute
 // one repair and a confirming re-review.
 const defaultSelfReviewRounds = 1
 
+// defaultImplementParallel is how many issues may be implemented at once per
+// repository when implementParallel is absent. A review or self-review can
+// hold one work slot for a long time; three lets independent issues keep
+// moving instead of queueing behind a single long task.
+const defaultImplementParallel = 3
+
 // selfReviewRounds is the configured pre-PR budget. A zero-value Config (tests
 // and older callers that build Config by hand) falls back to the default.
 func (c *Config) selfReviewRounds() int {
@@ -445,7 +451,7 @@ func loadConfig(file string) (*Config, error) {
 		cfg.PlanParallel = 5
 	}
 	if cfg.ImplementParallel == 0 {
-		cfg.ImplementParallel = 1
+		cfg.ImplementParallel = defaultImplementParallel
 	}
 	if cfg.WebPort < 0 || cfg.WebPort > 65535 {
 		cfg.WebPort = 0

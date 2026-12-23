@@ -662,7 +662,7 @@ func buildWizardJSON(answers wizardConfig) ([]byte, error) {
 	if answers.PlanParallel != 0 && answers.PlanParallel != 5 {
 		output["planParallel"] = answers.PlanParallel
 	}
-	if answers.ImplementParallel != 0 && answers.ImplementParallel != 1 {
+	if answers.ImplementParallel != 0 && answers.ImplementParallel != defaultImplementParallel {
 		output["implementParallel"] = answers.ImplementParallel
 	}
 	if answers.PlanTimeoutMin != 0 && answers.PlanTimeoutMin != 15 {
@@ -774,7 +774,7 @@ func loadWizardDefaults(file string) wizardConfig {
 		MaxFixRounds:        3,
 		SelfReviewRounds:    defaultSelfReviewRounds,
 		PlanParallel:        5,
-		ImplementParallel:   1,
+		ImplementParallel:   defaultImplementParallel,
 		PlanTimeoutMin:      15,
 		ImplementTimeoutMin: 60,
 	}

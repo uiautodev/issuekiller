@@ -560,7 +560,7 @@ func TestLoadConfigParallelKeys(t *testing.T) {
 	}{
 		{`{"repos":["me/app"],"implementParallel":2}`, 2, false},
 		{`{"repos":["me/app"],"maxParallel":3}`, 3, true},
-		{`{"repos":["me/app"]}`, 1, false},
+		{`{"repos":["me/app"]}`, 3, false},
 	}
 	for _, c := range cases {
 		dir := t.TempDir()

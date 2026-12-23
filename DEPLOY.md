@@ -249,7 +249,7 @@ Non-zero exit or missing lines → see failures.
 
 Optional: `pollIntervalSec` (30), `webhook` (true), `maxFixRounds` (3),
 `selfReviewRounds` (1 — the pre-PR self-review/fix loop),
-`planParallel` (5) and `implementParallel` (1), both **per repository**,
+`planParallel` (5) and `implementParallel` (3), both **per repository**,
 `selfUpdate` (false), `followMaster` (false), `updateProxy` (empty = direct only), `webPort` (0 = off;
 `8787` serves the dashboard on 127.0.0.1), `planTimeoutMin` (15),
 `reviewTimeoutMin` (30), `implementTimeoutMin` (60), `worktreeRoot` (state dir),

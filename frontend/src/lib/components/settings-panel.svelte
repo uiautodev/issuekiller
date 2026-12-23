@@ -19,6 +19,13 @@
 	import { t } from '#lib/i18n.svelte.ts';
 	import { FALLBACK_AGENTS } from '#lib/project-config.ts';
 	import {
+		DEFAULT_IMPLEMENT_PARALLEL,
+		PARALLEL_MAX,
+		PARALLEL_MIN,
+		parallelOrDefault,
+		parseParallel
+	} from '#lib/parallel.ts';
+	import {
 		DEFAULT_MAX_FIX_ROUNDS,
 		DEFAULT_SELF_REVIEW_ROUNDS,
 		parseRounds,
@@ -64,7 +71,7 @@
 	let configVersion = $state('–');
 	let configProblem = $state('');
 
-	let form = $state({ agent: 'opencode', model: '', proxy: '', webPort: '0', updateProxy: '', selfUpdate: false, followMaster: false, maxFixRounds: String(DEFAULT_MAX_FIX_ROUNDS), selfReviewRounds: String(DEFAULT_SELF_REVIEW_ROUNDS) });
+	let form = $state({ agent: 'opencode', model: '', proxy: '', webPort: '0', updateProxy: '', selfUpdate: false, followMaster: false, maxFixRounds: String(DEFAULT_MAX_FIX_ROUNDS), selfReviewRounds: String(DEFAULT_SELF_REVIEW_ROUNDS), implementParallel: String(DEFAULT_IMPLEMENT_PARALLEL) });
 
 	let agents = $state<{ id: string; name?: string; version?: string }[]>([]);
 	let models = $state<string[]>([]);
@@ -174,6 +181,12 @@
 				DEFAULT_SELF_REVIEW_ROUNDS
 			)
 		);
+		form.implementParallel = String(
+			parallelOrDefault(
+				pick(configDoc, 'implementParallel', DEFAULT_IMPLEMENT_PARALLEL),
+				DEFAULT_IMPLEMENT_PARALLEL
+			)
+		);
 		models = [];
 		detected = null;
 		update = null;
@@ -220,12 +233,20 @@
 			setFeedback(t('settings.roundsInvalid'), 'fail');
 			return;
 		}
+		const implementParallel = parseParallel(form.implementParallel);
+		if (implementParallel === null) {
+			document.getElementById('settings-implement-parallel')?.focus();
+			setFeedback(t('settings.parallelInvalid'), 'fail');
+			return;
+		}
 		// Keep a sparse config sparse: the wizard omits defaults, so only a
 		// non-default count is written.
 		if (maxFixRounds === DEFAULT_MAX_FIX_ROUNDS) delete doc.maxFixRounds;
 		else doc.maxFixRounds = maxFixRounds;
 		if (selfReviewRounds === DEFAULT_SELF_REVIEW_ROUNDS) delete doc.selfReviewRounds;
 		else doc.selfReviewRounds = selfReviewRounds;
+		if (implementParallel === DEFAULT_IMPLEMENT_PARALLEL) delete doc.implementParallel;
+		else doc.implementParallel = implementParallel;
 
 		busy = 'save';
 		setFeedback(t('settings.saving'));
@@ -651,6 +672,28 @@
 							/>
 							<span id="settings-self-review-rounds-hint" class="text-xs text-muted-foreground">
 								{t('settings.selfReviewRoundsHint')}
+							</span>
+						</div>
+						<div class="flex min-w-[150px] flex-1 flex-col gap-1">
+							<label
+								for="settings-implement-parallel"
+								class="text-xs tracking-[0.04em] text-muted-foreground"
+							>
+								{t('settings.implementParallel')}
+							</label>
+							<Input
+								id="settings-implement-parallel"
+								type="number"
+								min={PARALLEL_MIN}
+								max={PARALLEL_MAX}
+								step="1"
+								inputmode="numeric"
+								required
+								aria-describedby="settings-implement-parallel-hint"
+								bind:value={form.implementParallel}
+							/>
+							<span id="settings-implement-parallel-hint" class="text-xs text-muted-foreground">
+								{t('settings.implementParallelHint')}
 							</span>
 						</div>
 					</div>

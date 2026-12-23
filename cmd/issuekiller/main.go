@@ -620,7 +620,7 @@ func serveSetup(configFile string, webPort int, reason string) {
 	store, _ := LoadStore()
 	cfg := &Config{
 		File: configFile, WebPort: webPort, PollInterval: 30 * time.Second,
-		CodingAgent: "opencode", Language: "auto", PlanParallel: 5, ImplementParallel: 1,
+		CodingAgent: "opencode", Language: "auto", PlanParallel: 5, ImplementParallel: defaultImplementParallel,
 	}
 	reload := make(chan struct{}, 1)
 	server, err := startWeb(cfg, nil, store, log, webOptions{

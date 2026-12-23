@@ -104,6 +104,12 @@ func TestSetupWizardWritesMinimalConfig(t *testing.T) {
 	if cfg.CodingAgent != "opencode" || cfg.Model != "" || cfg.Proxy != "" {
 		t.Fatalf("agent/model/proxy = %q/%q/%q", cfg.CodingAgent, cfg.Model, cfg.Proxy)
 	}
+	if cfg.ImplementParallel != defaultImplementParallel {
+		t.Fatalf("implementParallel default = %d, want %d", cfg.ImplementParallel, defaultImplementParallel)
+	}
+	if _, ok := written["implementParallel"]; ok {
+		t.Fatalf("a default implementParallel should be omitted, got %v", written)
+	}
 	if len(cfg.Repos[0].Approvers) != 1 || cfg.Repos[0].Approvers[0] != "me" {
 		t.Fatalf("approvers = %+v", cfg.Repos[0].Approvers)
 	}

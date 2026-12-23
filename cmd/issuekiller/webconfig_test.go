@@ -70,7 +70,7 @@ func TestWebConfigRejectsCrossOrigin(t *testing.T) {
 
 func TestWebConfigSavesValidDocument(t *testing.T) {
 	web, path := newConfigTestWeb(t)
-	body := `{"config":{"repos":["o/r"],"codingAgent":"claude","webPort":9000,"updateProxy":"gh-proxy.com","selfUpdate":true}}`
+	body := `{"config":{"repos":["o/r"],"codingAgent":"claude","webPort":9000,"updateProxy":"gh-proxy.com","selfUpdate":true,"implementParallel":7}}`
 	recorder := putConfig(t, web, body, "http://127.0.0.1:8787")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", recorder.Code, recorder.Body.String())
@@ -82,8 +82,8 @@ func TestWebConfigSavesValidDocument(t *testing.T) {
 	if len(cfg.Repos) != 1 || cfg.Repos[0].CodingAgent != "claude" || cfg.WebPort != 9000 {
 		t.Fatalf("config = %+v", cfg)
 	}
-	if cfg.UpdateProxy != "https://gh-proxy.com" || !cfg.SelfUpdate {
-		t.Fatalf("update settings = %q selfUpdate=%v", cfg.UpdateProxy, cfg.SelfUpdate)
+	if cfg.UpdateProxy != "https://gh-proxy.com" || !cfg.SelfUpdate || cfg.ImplementParallel != 7 {
+		t.Fatalf("update settings = %q selfUpdate=%v implementParallel=%d", cfg.UpdateProxy, cfg.SelfUpdate, cfg.ImplementParallel)
 	}
 	if _, err := os.Stat(path + ".validate"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("validation temp file must be removed")
