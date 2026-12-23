@@ -200,3 +200,29 @@ func checkLabel(item CheckResult) string {
 	}
 	return label
 }
+
+// checkConclusionGreen reports whether a completed check run passed.
+func checkConclusionGreen(conclusion string) bool {
+	switch conclusion {
+	case "success", "neutral", "skipped":
+		return true
+	}
+	return false
+}
+
+// checksAllGreen reports whether every check run finished successfully.
+func checksAllGreen(runs CheckRuns) bool {
+	if len(runs.CheckRuns) == 0 {
+		return false
+	}
+	for _, run := range runs.CheckRuns {
+		conclusion := ""
+		if run.Conclusion != nil {
+			conclusion = *run.Conclusion
+		}
+		if run.Status != "completed" || !checkConclusionGreen(conclusion) {
+			return false
+		}
+	}
+	return true
+}

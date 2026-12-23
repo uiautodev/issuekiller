@@ -161,14 +161,19 @@ dependencies.
 | `main.go` | flags, startup order, daemonize, lock, shutdown/reexec |
 | `process_unix.go`, `process_windows.go` | the platform layer: liveness, terminate/process tree, detach, shell, `exec` |
 | `config.go` | config parsing, normalization, per-repo defaults |
-| `router.go` | event handling, commands, state machine, job scheduler (`plan`/`work`/`ci` queues), startup scan |
+| `router.go` | job scheduler core: per-repo queues/workers, dedupe and per-PR locks, snapshot/idle, job keys and resume state, CI/cleanup setters |
+| `commands.go` | comment/mention/quote/approval parsing, `HandleTrigger` command routing, unrouted-comment replies and extra notes |
+| `dispatch.go` | first-stage choice and issue job dispatch (bug/plan/build, approve/cancel/web actions, fast/heavy merge lane) |
+| `reactions.go` | 👍 reaction handling and status/review reaction polling fallback |
+| `review_router.go` | review job queueing (manual/requested/auto/apply), PR feedback handlers and review-row cleanup |
+| `lifecycle.go` | issue close/reopen handling, startup scan, comment recovery scan and the poll cycle |
 | `actions.go` | the issue stages: plan, implement, revise, and their shared helpers |
 | `review.go` | PR review flow, self-review rounds, PR modify and PR merge (`doModifyPR`, `doMergePR`) |
 | `ci.go` | CI gate and repair, check-run evaluation, conflict resolution |
 | `merge.go` | merge paths (fast/heavy), finish/cancel/close and `blockIssue` |
-| `retry.go` | network-failure classification, the resume-after-outage backoff and which stage may be retried |
+| `retry.go` | network-failure classification, the resume-after-outage backoff and which stage may be retried; blocked-CI/merge-prompt/notice retries and interrupted-merge resume |
 | `security.go` | deterministic diff scan for malicious PRs: risk levels, pattern/path rules, merging the agent's `security` verdict, refusal comments |
-| `checks.go` | `checks.json` detection/loading/execution and the summary line |
+| `checks.go` | `checks.json` detection/loading/execution, the summary line and check-run green helpers |
 | `gh.go` | GitHub REST client: issues, comments, PRs, labels, reviews, check runs, workflow runs/jobs, hooks, tags, commits, releases, asset uploads; token resolution and the 401 refresh retry |
 | `oauth.go` | built-in GitHub Device Flow, token file (`~/.issuekiller/token`, 0600), expiry/refresh, legacy `hosts.yml` reader |
 | `git.go` | managed clone, worktrees, commit/push, diff/stat, env |
@@ -264,7 +269,7 @@ re-read is retried (`retryFetch`, 4 attempts, doubling from 1 s) because smee
 never replays a webhook: dropping one on a proxy hiccup loses the command for
 good. The poller is the second net (see the PR comment scan below).
 
-`resolveCommand` (`router.go`) accepts an approver mention followed by:
+`resolveCommand` (`commands.go`) accepts an approver mention followed by:
 
 | input | command |
 | --- | --- |
